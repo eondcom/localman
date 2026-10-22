@@ -78,6 +78,14 @@ fn build_vhost_body(p: &VhostProject) -> String {
     }
 }
 
+/// HTTPS 포트. 설정(`https_port`)에 없으면 443.
+pub(crate) fn https_port() -> u16 {
+    match load_settings().https_port {
+        0 => 443,
+        p => p,
+    }
+}
+
 /// :80 설정을 그대로 복제해 :443 가상호스트를 만든다. http 도 계속 열어 둔다
 /// (dev server 나 외부 콜백이 http 를 쓰는 경우가 있어 강제로 넘기지 않는다).
 pub(crate) fn tls_vhost(conf80: &str, tls: &CertPaths) -> String {
@@ -85,17 +93,29 @@ pub(crate) fn tls_vhost(conf80: &str, tls: &CertPaths) -> String {
     conf80.replacen(
         "<VirtualHost *:80>\n",
         &format!(
-            "<VirtualHost *:443>\n\
+            "<VirtualHost *:{}>\n\
              \x20   SSLEngine on\n\
              \x20   SSLCertificateFile \"{}\"\n\
              \x20   SSLCertificateKeyFile \"{}\"\n\
              \x20   # 프록시 뒤 앱이 https 로 접속된 걸 알도록 (리다이렉트·쿠키 Secure 판단)\n\
              \x20   RequestHeader set X-Forwarded-Proto https\n",
+            https_port(),
             tls.cert.display(),
             tls.key.display(),
         ),
         1,
     )
+}
+
+/// 등록된 프로젝트의 vhost 를 모두 다시 쓴다. Apache 를 켤 때 부른다.
+/// PC 를 옮기거나 Homebrew 를 새로 깔면 vhost 폴더가 비는데, vhost 는 프로젝트를 추가·수정할 때만
+/// 써지므로 그대로면 모든 도메인이 첫 번째 vhost 로 떨어진다. HTTPS 포트가 바뀐 옛 파일도 함께 고친다.
+pub(crate) fn sync_vhosts() {
+    for p in list_projects() {
+        if let Err(e) = write_vhost(&p) {
+            eprintln!("[localman] vhost 동기화 실패 ({}): {e}", p.id);
+        }
+    }
 }
 
 pub(crate) fn write_vhost(p: &VhostProject) -> Result<(), String> {
@@ -198,7 +218,7 @@ mod tests {
             key: "/Users/me/Library/Application Support/localman/tls/certs/demo.localhost.key".into(),
         };
         let tls = tls_vhost(&conf, &paths);
-        assert!(tls.starts_with("<VirtualHost *:443>\n"));
+        assert!(tls.starts_with(&format!("<VirtualHost *:{}>\n", https_port())));
         assert!(!tls.contains("*:80"));
         // 공백이 있는 경로는 따옴표로 감싸야 Apache 가 읽는다
         assert!(tls.contains("SSLCertificateFile \"/Users/me/Library/Application Support/"));

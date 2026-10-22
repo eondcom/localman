@@ -53,6 +53,9 @@ pub struct Settings {
     /// 화면 크기 (%) — macOS 기본 앱과 비슷한 밀도가 되도록 기본 90
     #[serde(default = "default_ui_scale")]
     pub ui_scale: u8,
+    /// https 포트. 비워 두면(0) 443. 다른 프로그램(Tailscale 등)이 443 을 쥐고 있으면 8443 처럼 바꾼다
+    #[serde(default)]
+    pub https_port: u16,
 }
 
 fn default_ui_scale() -> u8 {

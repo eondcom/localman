@@ -214,6 +214,7 @@ pub fn toggle_service(name: &str, start: bool) -> Result<(), String> {
     let output = if name == "apache2" {
         if start {
             ensure_httpd_base()?;
+            crate::domain::apache::sync_vhosts();
         }
         // 80포트를 열려면 root여야 한다. scripts/macos/install-sudoers.sh 가 이 명령만 허용한다.
         Command::new("sudo").args(["-n", &apachectl(), action]).output()
@@ -319,7 +320,7 @@ fn ensure_httpd_base() -> Result<(), String> {
         BLOCK_BEGIN.to_string(),
         format!("Define APACHE_LOG_DIR {}", apache_log_dir()),
         "ServerName localhost".to_string(),
-        "Listen 443".to_string(),
+        format!("Listen {}", crate::domain::apache::https_port()),
     ];
     if let Some((module, path)) = php_module() {
         for lib in php_preloads(&path) {

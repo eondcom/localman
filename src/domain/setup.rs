@@ -146,6 +146,16 @@ pub fn deps_ready(project: &VhostProject) -> bool {
     }
 }
 
+/// venv 를 만들 Python. Finder 에서 연 앱은 PATH 가 /usr/bin 뿐이라 `python3` 는
+/// 오래된 시스템 Python 이 된다 — Homebrew 것이 있으면 그것을 먼저 쓴다.
+fn host_python() -> String {
+    ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .unwrap_or("python3")
+        .to_string()
+}
+
 /// venv 생성 + 패키지 설치 (동기, 시간이 걸릴 수 있음)
 pub fn setup_venv(project: &VhostProject) -> Result<String, String> {
     let base = project.work_dir();
@@ -153,11 +163,12 @@ pub fn setup_venv(project: &VhostProject) -> Result<String, String> {
     let venv_python = format!("{venv}/bin/python3");
     let pip = format!("{venv}/bin/pip");
 
-    // venv 생성
+    // venv 생성. 폴더는 있는데 python3 링크가 끊겨 있으면(PC 를 옮기거나 Homebrew Python 이
+    // 바뀐 경우) venv 가 새로 만들어지지 않으므로 --clear 로 다시 만든다.
     if !std::path::Path::new(&venv_python).exists() {
         eprintln!("[localman] venv 생성 중: {venv}");
-        let r = std::process::Command::new("python3")
-            .args(["-m", "venv", &venv])
+        let r = std::process::Command::new(host_python())
+            .args(["-m", "venv", "--clear", &venv])
             .output()
             .map_err(|e| trf("venv 생성 실패: {0}", &[&e]))?;
         if !r.status.success() {

@@ -174,7 +174,8 @@ impl DatabaseState {
                     "localhost".to_string()
                 };
                 // 자격증명이 갖춰졌으면 Connect 를 누르지 않아도 바로 목록을 불러온다.
-                if self.password.is_empty() {
+                // 로컬 PostgreSQL 은 비밀번호 없이(trust) 쓰는 경우가 많아 비밀번호가 비어도 시도한다.
+                if self.password.is_empty() && engine != DbEngine::PostgreSql {
                     Task::none()
                 } else {
                     Task::done(DatabaseMessage::Connect)
