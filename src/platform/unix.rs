@@ -72,23 +72,27 @@ pub fn signal_group(pgid: u32, sig: &str) -> Result<(), String> {
     }
 }
 
+/// hosts 한 줄에 이 호스트 이름이 정확히 있는지 (주석 제외, 부분 문자열은 아님)
+pub(crate) fn hosts_line_has(line: &str, domain: &str) -> bool {
+    let line = line.split('#').next().unwrap_or("");
+    line.split_whitespace().skip(1).any(|h| h.eq_ignore_ascii_case(domain))
+}
+
+/// hosts 내용에 이 주소를 넣거나 뺀 결과 (바뀔 것이 없으면 None)
+pub(crate) fn hosts_with(hosts: &str, domain: &str, add: bool) -> Option<String> {
+    let has = hosts.lines().any(|l| hosts_line_has(l, domain));
+    if add {
+        if has { return None; }
+        Some(format!("{}\n127.0.0.1\t{domain}\n", hosts.trim_end_matches('\n')))
+    } else {
+        if !has { return None; }
+        Some(hosts.lines().filter(|l| !hosts_line_has(l, domain)).collect::<Vec<_>>().join("\n") + "\n")
+    }
+}
+
 pub fn update_hosts(domain: &str, add: bool) -> Result<(), String> {
     let hosts = fs::read_to_string("/etc/hosts").map_err(|e| e.to_string())?;
-    let entry = format!("127.0.0.1\t{domain}");
-
-    let new_hosts = if add {
-        if hosts.contains(domain) {
-            return Ok(());
-        }
-        format!("{hosts}\n{entry}\n")
-    } else {
-        hosts
-            .lines()
-            .filter(|l| !l.contains(domain))
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n"
-    };
+    let Some(new_hosts) = hosts_with(&hosts, domain, add) else { return Ok(()) };
 
     let tmp = "/tmp/localman_hosts";
     fs::write(tmp, new_hosts).map_err(|e| e.to_string())?;
@@ -190,5 +194,24 @@ mod tests {
         assert!(reaped, "종료된 서버가 좀비로 남았습니다");
         let out = Command::new("true").output().expect("output() 이 실패했습니다");
         assert!(out.status.success());
+    }
+}
+
+#[cfg(test)]
+mod hosts_tests {
+    use super::*;
+
+    #[test]
+    fn hosts_match_exact_name_only() {
+        let h = "127.0.0.1\tlocalhost\n127.0.0.1\tyncare.localhost\n127.0.0.1\tv1.yncare.localhost\n";
+        // 빼기: yncare 만 빠지고 v1.yncare 는 남는다
+        let out = hosts_with(h, "yncare.localhost", false).unwrap();
+        assert!(!out.lines().any(|l| hosts_line_has(l, "yncare.localhost")));
+        assert!(out.lines().any(|l| hosts_line_has(l, "v1.yncare.localhost")));
+        // 넣기: v1.yncare 가 있어도 yncare 는 따로 들어간다
+        let h2 = "127.0.0.1\tv1.yncare.localhost\n";
+        assert!(hosts_with(h2, "yncare.localhost", true).unwrap().contains("127.0.0.1\tyncare.localhost"));
+        assert!(hosts_with(h2, "v1.yncare.localhost", true).is_none());
+        assert!(!hosts_line_has("# 127.0.0.1 yncare.localhost", "yncare.localhost"));
     }
 }

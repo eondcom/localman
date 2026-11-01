@@ -182,6 +182,54 @@ pub fn update_project(
     Ok(())
 }
 
+/// 사이트 주소 검사 — `*.localhost` 아래 한 단계 이상 (예: `v1.yncare.localhost`).
+/// 각 이름 조각은 영문 소문자·숫자·`-`, 앞뒤 `-` 금지. 브라우저가 `*.localhost` 를 모두 127.0.0.1 로 보낸다.
+pub fn valid_domain(domain: &str) -> Result<String, String> {
+    let d = domain.trim().trim_end_matches('.').to_lowercase();
+    let Some(head) = d.strip_suffix(".localhost") else {
+        return Err("domain: must end with .localhost (e.g. v1.yncare.localhost)".into());
+    };
+    if head.is_empty() || head.len() > 200 {
+        return Err("domain: name before .localhost is empty or too long".into());
+    }
+    for label in head.split('.') {
+        let ok = !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if !ok {
+            return Err(format!("domain: invalid part '{label}' — lowercase letters, digits, - only"));
+        }
+    }
+    if head == "pma" {
+        return Err("domain: pma.localhost is reserved for the DB tool".into());
+    }
+    Ok(d)
+}
+
+/// 사이트 주소만 바꾼다 — 옛 hosts 줄을 빼고 vhost(·https 인증서)를 새 주소로 다시 쓴 뒤 저장.
+/// 프로젝트 id(설정 파일 이름)는 그대로라 dev 서버·DB 연결은 영향 없다.
+pub fn set_project_domain(id: &str, domain: &str) -> Result<VhostProject, String> {
+    let domain = valid_domain(domain)?;
+    let mut list = list_projects();
+    if let Some(o) = list.iter().find(|p| p.id != id && p.domain == domain) {
+        return Err(format!("domain {domain} is already used by project {}", o.id));
+    }
+    let p = list.iter_mut().find(|p| p.id == id).ok_or_else(|| tr("프로젝트를 찾을 수 없습니다.").to_string())?;
+    let old = std::mem::replace(&mut p.domain, domain.clone());
+    let updated = p.clone();
+    // vhost 를 먼저 — Apache 설정 검사에 실패하면 아무것도 바꾸지 않는다
+    write_vhost(&updated)?;
+    if old != domain {
+        update_hosts(&old, false)?;
+    }
+    update_hosts(&domain, true)?;
+    save_projects(&list)?;
+    eprintln!("[localman] 사이트 주소 변경: {id} {old} → {domain}");
+    Ok(updated)
+}
+
 /// 사이트와 DB 연결만 바꾼다 (vhost 는 그대로).
 pub fn set_project_db(id: &str, db: Option<ProjectDb>) -> Result<(), String> {
     let mut list = list_projects();
@@ -208,6 +256,16 @@ fn save_projects(list: &[VhostProject]) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::domain::test_util::project;
+
+    #[test]
+    fn domain_rules() {
+        assert_eq!(valid_domain("v1.yncare.localhost").unwrap(), "v1.yncare.localhost");
+        assert_eq!(valid_domain("API-V1.Yncare.localhost.").unwrap(), "api-v1.yncare.localhost");
+        assert!(valid_domain("yncare.localhost").is_ok());
+        for bad in ["yncare.test", ".localhost", "a..b.localhost", "-a.localhost", "a_b.localhost", "pma.localhost", "x y.localhost"] {
+            assert!(valid_domain(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn port_is_free_sees_listeners_on_any_address() {

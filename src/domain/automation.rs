@@ -48,11 +48,12 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "add_project",
-        description: "Register a local site. It is served at http://<id>.localhost (Apache vhost + hosts entry). type: php (served directly), python or nextjs (dev server proxied by Apache).",
+        description: "Register a local site. It is served at http://<id>.localhost, or at `domain` when given (any name under .localhost, e.g. v1.yncare.localhost) (Apache vhost + hosts entry). type: php (served directly), python or nextjs (dev server proxied by Apache).",
         schema: || json!({
             "type": "object",
             "properties": {
-                "id": { "type": "string", "description": "lowercase letters, digits, - (becomes <id>.localhost)" },
+                "id": { "type": "string", "description": "lowercase letters, digits, - (becomes <id>.localhost unless domain is given)" },
+                "domain": { "type": "string", "description": "optional site address under .localhost with dots allowed, e.g. v1.yncare.localhost" },
                 "path": { "type": "string", "description": "absolute folder path" },
                 "name": { "type": "string" },
                 "type": { "type": "string", "enum": ["php", "python", "nextjs"] },
@@ -61,6 +62,11 @@ pub const TOOLS: &[Tool] = &[
             },
             "required": ["id", "path"]
         }),
+    },
+    Tool {
+        name: "set_project_domain",
+        description: "Change the address of a registered site to any name under .localhost (dots allowed, e.g. v1.yncare.localhost). Rewrites the Apache vhost (and HTTPS certificate) and the hosts entry; the project id, folder, port and dev server stay the same.",
+        schema: || json!({ "type": "object", "properties": { "id": { "type": "string" }, "domain": { "type": "string" } }, "required": ["id", "domain"] }),
     },
     Tool {
         name: "start_project",
@@ -291,15 +297,29 @@ pub fn call(name: &str, args: &Value) -> Result<Value, String> {
                 id: id.clone(),
                 name: str_arg(args, "name").unwrap_or(&id).to_string(),
                 path: path.to_string(),
-                domain: format!("{id}.localhost"),
+                domain: match str_arg(args, "domain") {
+                    Some(d) => {
+                        let d = super::project::valid_domain(d)?;
+                        if let Some(o) = list_projects().iter().find(|o| o.domain == d) {
+                            return Err(format!("domain {d} is already used by project {}", o.id));
+                        }
+                        d
+                    }
+                    None => format!("{id}.localhost"),
+                },
                 project_type,
                 port,
                 start_command,
                 app_dir: String::new(),
                 db: None,
             };
+            let url = format!("http://{}", p.domain);
             add_project(p)?;
-            Ok(json!({ "id": id, "url": format!("http://{id}.localhost") }))
+            Ok(json!({ "id": id, "url": url }))
+        }
+        "set_project_domain" => {
+            let p = super::project::set_project_domain(required(args, "id")?, required(args, "domain")?)?;
+            Ok(json!({ "id": p.id, "url": format!("http://{}", p.domain) }))
         }
         "start_project" => {
             let p = find_project(required(args, "id")?)?;
