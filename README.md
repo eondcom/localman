@@ -1,5 +1,7 @@
 # LocalMan
 
+> 세션을 다시 열면 먼저 [NEXT.md](NEXT.md) 를 본다.
+
 로컬 개발 환경 관리자 — PHP/Python/Next.js 프로젝트를 Apache vhost + MariaDB/PostgreSQL로 관리합니다.
 
 ## 기능
@@ -270,3 +272,18 @@ LocalMan은 Apple 미서명 앱이라 처음 실행할 때 우클릭 → **열�
 - Rust + [Iced](https://github.com/iced-rs/iced) GUI
 - Apache2 vhost 기반 로컬 도메인
 - MariaDB/PostgreSQL CLI 래핑
+
+## 다음 세션에서 할 일
+
+자세한 우선순위 목록은 [NEXT.md](NEXT.md) 를 참고한다.
+
+## 세션 로그
+
+- **2026-10-22~23**: Intel 맥북 → Apple Silicon(M5) 이전 보완 (`docs/apple-silicon-migration-2026-10-22.md`, 커밋 `9b15ffa`·`d9e610c`).
+- **2026-11-30**: `biz.localhost`(`hvl`, `pssd-local`) Apache 503 프록시 오류(`127.0.0.1:8765` Connection refused) 원인 확인 및 복구 — `~/Library/Application Support/localman/projects.json` 의 `hvl` 설정에서 `"app_dir": "static"` → `""`, `"start_command": "venv/bin/python3 app.py"` → `".venv/bin/python3 server.py"` 로 수정 후 `localman` MCP `start_project("hvl")` 기동(PID `59900`, `127.0.0.1:8765` LISTEN, `GET http://biz.localhost/` HTTP `200` 확인).
+
+&nbsp;
+
+관련 세션
+
+`agy --resume 035cf3d0-9cb4-492a-9469-587422331c4e`
