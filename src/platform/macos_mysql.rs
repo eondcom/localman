@@ -144,12 +144,51 @@ fn find_latest() -> Result<(String, String), String> {
     Err(tr("MySQL 8.4 배포 파일을 찾지 못했습니다.").into())
 }
 
+/// 내려받은 MySQL 아카이브의 SHA-256 또는 MD5 체크섬을 공식 체크섬 텍스트와 대조한다.
+pub(crate) fn verify_archive_checksum(data: &[u8], expected_text: &str) -> Result<(), String> {
+    let expected = expected_text.split_whitespace().next().unwrap_or("").to_lowercase();
+    if expected.len() == 64 && expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        let actual = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(data));
+        return if actual == expected {
+            Ok(())
+        } else {
+            Err("MySQL archive SHA-256 checksum mismatch".into())
+        };
+    }
+    if expected.len() == 32 && expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        let actual = format!("{:x}", md5::compute(data));
+        return if actual == expected {
+            Ok(())
+        } else {
+            Err("MySQL archive MD5 checksum mismatch".into())
+        };
+    }
+    Err("missing or malformed MySQL archive checksum".into())
+}
+
+fn fetch_checksum(url: &str) -> Result<String, String> {
+    for suffix in [".sha256", ".md5"] {
+        let out = Command::new("curl")
+            .args(["-fsSL", "--retry", "2", &format!("{url}{suffix}")])
+            .output()
+            .map_err(|e| trf("curl 실행 실패: {0}", &[&e]))?;
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !text.is_empty() {
+                return Ok(text);
+            }
+        }
+    }
+    Err("could not fetch official MySQL checksum (.sha256 or .md5)".into())
+}
+
 pub fn install() -> Result<String, String> {
     let (ver, url) = find_latest()?;
+    let expected_sum = fetch_checksum(&url)?;
     let tools = data_root().join("tools");
     fs::create_dir_all(&tools).map_err(|e| e.to_string())?;
     let archive = tools.join("mysql.tar.gz");
-    // cdn.mysql.com 에서 HTTPS 로만 받는다
+    // cdn.mysql.com 에서 HTTPS 로만 받고, 공식 체크섬 검증 통과 후에만 압축을 푼다
     let out = Command::new("curl")
         .args(["-fSL", "--retry", "2", "-o"])
         .arg(&archive)
@@ -157,7 +196,16 @@ pub fn install() -> Result<String, String> {
         .output()
         .map_err(|e| trf("curl 실행 실패: {0}", &[&e]))?;
     if !out.status.success() {
+        let _ = fs::remove_file(&archive);
         return Err(trf("MySQL 받기 실패: {0}", &[&String::from_utf8_lossy(&out.stderr).trim()]));
+    }
+    let bytes = fs::read(&archive).map_err(|e| {
+        let _ = fs::remove_file(&archive);
+        e.to_string()
+    })?;
+    if let Err(e) = verify_archive_checksum(&bytes, &expected_sum) {
+        let _ = fs::remove_file(&archive);
+        return Err(e);
     }
     let out = Command::new("tar").arg("-xzf").arg(&archive).arg("-C").arg(&tools).output().map_err(|e| e.to_string())?;
     let _ = fs::remove_file(&archive);
@@ -195,4 +243,20 @@ pub fn install() -> Result<String, String> {
         }
     }
     Ok(trf("MySQL {0} LTS 설치·시작 완료 (root 비밀번호: {1})", &[&ver, &ROOT_PASSWORD]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_archive_checksum_accepts_valid_and_rejects_mismatch() {
+        let data = b"mysql archive payload";
+        let sha = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(data));
+        let md5sum = format!("{:x}", md5::compute(data));
+        assert!(verify_archive_checksum(data, &format!("{sha}  mysql.tar.gz")).is_ok());
+        assert!(verify_archive_checksum(data, &format!("{md5sum}  mysql.tar.gz")).is_ok());
+        assert!(verify_archive_checksum(data, "00000000000000000000000000000000").is_err());
+        assert!(verify_archive_checksum(data, "").is_err());
+    }
 }

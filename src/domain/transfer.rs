@@ -77,10 +77,36 @@ pub(crate) fn hostname() -> String {
 }
 
 pub(crate) fn scratch_dir(tag: &str) -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("localman-{tag}-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&dir).map_err(|e| trf("임시 폴더 생성 실패: {0}", &[&e]))?;
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let safe_tag: String = tag
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let dir = super::private_tmp_dir()?.join(format!("localman-{safe_tag}-{}-{nanos}-{seq}", std::process::id()));
+    super::ensure_private_dir(&dir).map_err(|e| trf("임시 폴더 생성 실패: {0}", &[&e]))?;
     Ok(dir)
+}
+
+/// 번들 내부 상대 경로가 bundle_dir 밖으로 탈출하거나 심볼릭 링크를 가리키지 않는지 검증한다.
+pub(crate) fn safe_bundle_rel(bundle_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let p = Path::new(rel);
+    if rel.is_empty() || !p.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(format!("invalid bundle file path: {rel}"));
+    }
+    let candidate = bundle_dir.join(p);
+    if fs::symlink_metadata(&candidate).ok().is_some_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("refusing symlink in bundle: {rel}"));
+    }
+    let root_canon = fs::canonicalize(bundle_dir).map_err(|e| e.to_string())?;
+    let file_canon = fs::canonicalize(&candidate).map_err(|e| e.to_string())?;
+    if !file_canon.starts_with(&root_canon) || !file_canon.is_file() {
+        return Err(format!("bundle file escapes bundle directory: {rel}"));
+    }
+    Ok(file_canon)
 }
 
 /// 기본 파일 이름: localman-backup-<호스트>-<YYYYMMDD-HHMM>.tar.gz
@@ -130,6 +156,10 @@ fn export_into(work: &Path, dest: &Path, opts: &ExportOptions) -> Result<String,
     // DB 덤프
     let mut dumps: Vec<DbDump> = Vec::new();
     for (engine, name) in &opts.databases {
+        if let Err(e) = super::database::validate_db_name(name) {
+            notes.push(format!("✗ DB {name}: {e}"));
+            continue;
+        }
         let Some(c) = connection_for(*engine) else {
             notes.push(format!("✗ {}", trf("{0} {1}: 저장된 접속 정보가 없어 건너뜀", &[&engine.label(), name])));
             continue;
@@ -176,7 +206,14 @@ fn export_into(work: &Path, dest: &Path, opts: &ExportOptions) -> Result<String,
 /// 준비된 폴더를 백업 묶음(tar.gz)으로 만든다. 실패하면 반쯤 쓰인 파일을 남기지 않는다.
 pub(crate) fn pack_dir(work: &Path, dest: &Path) -> Result<(), String> {
     let write = || -> Result<(), String> {
-        let file = fs::File::create(dest).map_err(|e| trf("파일 만들기 실패: {0}", &[&e]))?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(dest).map_err(|e| trf("파일 만들기 실패: {0}", &[&e]))?;
         let mut tar = tar::Builder::new(GzEncoder::new(file, Compression::default()));
         tar.append_dir_all(".", work).map_err(|e| trf("압축 실패: {0}", &[&e]))?;
         tar.into_inner()
@@ -376,6 +413,17 @@ pub fn import_bundle(bundle: &Bundle, opts: &ImportOptions) -> Vec<String> {
     if opts.restore_databases {
         for d in &bundle.manifest.databases {
             let label = format!("{} {}", d.engine.label(), d.name);
+            if let Err(e) = super::database::validate_db_name(&d.name) {
+                log.push(format!("✗ DB {label}: {e}"));
+                continue;
+            }
+            let file = match safe_bundle_rel(&bundle.dir, &d.file) {
+                Ok(f) => f,
+                Err(e) => {
+                    log.push(format!("✗ DB {label}: {e}"));
+                    continue;
+                }
+            };
             let Some(c) = connection_for(d.engine) else {
                 log.push(format!(
                     "✗ {}",
@@ -388,7 +436,6 @@ pub fn import_bundle(bundle: &Bundle, opts: &ImportOptions) -> Vec<String> {
                 log.push(format!("· {}", trf("DB {0}: 이미 있어 건너뜀", &[&label])));
                 continue;
             }
-            let file = bundle.dir.join(&d.file);
             match import_sql(d.engine, &c.user, &c.password, &d.name, &file.to_string_lossy(), true) {
                 Ok(()) => log.push(format!(
                     "✓ {}",
@@ -528,6 +575,27 @@ mod tests {
         assert!(err.contains("새 버전"), "{err}");
         let _ = fs::remove_dir_all(&work);
         let _ = fs::remove_file(&out);
+    }
+
+    #[test]
+    fn rejects_manifest_db_file_traversal_and_enforces_private_scratch_dir() {
+        let work = scratch_dir("t-sec").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&work).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        fs::create_dir_all(work.join("databases/mariadb")).unwrap();
+        fs::write(work.join("databases/mariadb/ok.sql"), "SELECT 1;").unwrap();
+        assert!(safe_bundle_rel(&work, "databases/mariadb/ok.sql").is_ok());
+        assert!(safe_bundle_rel(&work, "../../etc/hosts").is_err());
+        assert!(safe_bundle_rel(&work, "/etc/hosts").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc/hosts", work.join("databases/mariadb/link.sql")).unwrap();
+            assert!(safe_bundle_rel(&work, "databases/mariadb/link.sql").is_err());
+        }
+        let _ = fs::remove_dir_all(&work);
     }
 }
 

@@ -90,23 +90,82 @@ pub(crate) fn hosts_with(hosts: &str, domain: &str, add: bool) -> Option<String>
     }
 }
 
+/// 프로젝트 ID가 안전한 사이트 식별자(^[a-z0-9][a-z0-9-]{0,62}$)인지 검증한다.
+pub fn is_valid_site_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 63
+        && !id.starts_with('-')
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// 브라우저로 열 수 있는 안전한 HTTP/HTTPS URL인지 검증한다.
+pub fn is_allowed_http_url(url: &str) -> bool {
+    let rest = if let Some(r) = url.strip_prefix("http://") {
+        r
+    } else if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    !rest.is_empty() && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// hosts 항목에 쓸 수 있는 안전한 도메인인지 검증한다.
+fn valid_hosts_domain(domain: &str) -> Result<(), String> {
+    if domain.is_empty()
+        || domain.len() > 253
+        || domain.chars().any(|c| c.is_control() || c.is_whitespace() || c == '#')
+    {
+        return Err(format!("invalid hosts domain: {domain}"));
+    }
+    Ok(())
+}
+
+/// 고정 루트 헬퍼를 stdin 입력과 함께 실행한다.
+pub(crate) fn run_privileged_helper(args: &[&str], stdin_data: Option<&[u8]>) -> Result<std::process::Output, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut cmd = Command::new("sudo");
+    cmd.arg("-n").arg(super::PRIVILEGED_HELPER).args(args);
+    cmd.stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let Some(data) = stdin_data {
+        if let Some(mut w) = child.stdin.take() {
+            w.write_all(data).map_err(|e| e.to_string())?;
+        }
+    }
+    child.wait_with_output().map_err(|e| e.to_string())
+}
+
 pub fn update_hosts(domain: &str, add: bool) -> Result<(), String> {
+    valid_hosts_domain(domain)?;
     let hosts = fs::read_to_string("/etc/hosts").map_err(|e| e.to_string())?;
     let Some(new_hosts) = hosts_with(&hosts, domain, add) else { return Ok(()) };
 
-    let tmp = "/tmp/localman_hosts";
-    fs::write(tmp, new_hosts).map_err(|e| e.to_string())?;
-    Command::new("sudo")
-        .args(["cp", tmp, "/etc/hosts"])
-        .output()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    let out = run_privileged_helper(&["update-hosts"], Some(new_hosts.as_bytes()))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(format!("/etc/hosts update failed (re-run install-sudoers.sh): {err}"))
+    }
+}
+
+/// sudo 폴백 없이 로그 파일의 마지막 `max_lines`줄만 직접 읽는다 (서버 로그, 예약 작업 로그용).
+pub fn read_log_direct(path: &str, max_lines: usize) -> Result<String, String> {
+    if !Path::new(path).exists() {
+        return Err(format!("{}\n{path}", tr("로그 파일이 아직 없습니다:")));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    Ok(crate::domain::eondctl::strip_ansi(&tail_lines(&String::from_utf8_lossy(&bytes), max_lines)))
 }
 
 /// 로그 파일의 마지막 `max_lines`줄을 읽어 반환한다.
 ///
-/// 로그 파일은 보통 `-rw-r--r--`(전체 읽기 가능)이므로 sudo 없이 직접 읽는다.
-/// 권한 문제로 직접 읽기에 실패하면 `sudo tail`로 한 번 더 시도한다.
+/// 일반 파일은 직접 읽고, 권한 오류가 나면 오직 검증된 Apache 에러 로그 경로에 대해서만
+/// 고정 루트 헬퍼(`read-log <id> <lines>`)로 폴백한다.
 pub fn read_log(path: &str, max_lines: usize) -> Result<String, String> {
     if !Path::new(path).exists() {
         // vhost ErrorLog 안내는 Apache 에러 로그에만 (서버 출력·예약 작업 로그는 실행해야 생긴다)
@@ -122,12 +181,13 @@ pub fn read_log(path: &str, max_lines: usize) -> Result<String, String> {
     match std::fs::read(path) {
         // 색을 쓰는 프로그램(spoofdpi 등)의 로그는 ESC 코드가 섞여 읽기 어렵다
         Ok(bytes) => Ok(crate::domain::eondctl::strip_ansi(&tail_lines(&String::from_utf8_lossy(&bytes), max_lines))),
-        Err(_) => {
-            // 2) 권한 문제 → sudo tail 폴백
-            let out = Command::new("sudo")
-                .args(["-n", "tail", "-n", &max_lines.to_string(), path])
-                .output()
-                .map_err(|e| e.to_string())?;
+        Err(direct_err) => {
+            // 2) 권한 문제: 검증된 Apache 에러 로그에 대해서만 고정 루트 헬퍼 호출
+            let Some(site_id) = super::apache_error_log_id(path) else {
+                return Err(format!("cannot read log file without elevated privileges: {direct_err}"));
+            };
+            let clamped = max_lines.clamp(1, 10000).to_string();
+            let out = run_privileged_helper(&["read-log", &site_id, &clamped], None)?;
             if out.status.success() {
                 Ok(crate::domain::eondctl::strip_ansi(&String::from_utf8_lossy(&out.stdout)))
             } else {
@@ -141,20 +201,15 @@ pub fn read_log(path: &str, max_lines: usize) -> Result<String, String> {
     }
 }
 
-/// 로그 파일을 비운다(truncate). 파일 소유자가 root이므로 sudo가 필요하다.
+/// 로그 파일을 비운다(truncate). 검증된 Apache 에러 로그만 허용하며 고정 루트 헬퍼를 사용한다.
 pub fn clear_log(path: &str) -> Result<(), String> {
     if !Path::new(path).exists() {
         return Err(tr("비울 로그 파일이 없습니다.").to_string());
     }
-    // 맥에는 truncate 명령이 없어 /dev/null 을 덮어써서 비운다.
-    #[cfg(target_os = "linux")]
-    let args = ["-n", "truncate", "-s", "0", path];
-    #[cfg(target_os = "macos")]
-    let args = ["-n", "/bin/cp", "/dev/null", path];
-    let out = Command::new("sudo")
-        .args(args)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let Some(site_id) = super::apache_error_log_id(path) else {
+        return Err("refusing to clear non-Apache log path".to_string());
+    };
+    let out = run_privileged_helper(&["clear-log", &site_id], None)?;
     if out.status.success() {
         Ok(())
     } else {
@@ -213,5 +268,62 @@ mod hosts_tests {
         assert!(hosts_with(h2, "yncare.localhost", true).unwrap().contains("127.0.0.1\tyncare.localhost"));
         assert!(hosts_with(h2, "v1.yncare.localhost", true).is_none());
         assert!(!hosts_line_has("# 127.0.0.1 yncare.localhost", "yncare.localhost"));
+    }
+
+    #[test]
+    fn site_id_and_http_url_validation() {
+        assert!(is_valid_site_id("demo"));
+        assert!(is_valid_site_id("my-app-1"));
+        for bad in ["", "../etc", "-dash", "a/b", "Upper", "a b", "a\nb"] {
+            assert!(!is_valid_site_id(bad), "site id should be rejected: {bad:?}");
+        }
+
+        assert!(is_allowed_http_url("http://demo.localhost"));
+        assert!(is_allowed_http_url("https://eond.com/path?a=1"));
+        for bad in [
+            "file:///System/Applications/Calculator.app",
+            "javascript:alert(1)",
+            "/etc/hosts",
+            "http://",
+            "https://demo.localhost\nopen",
+            "http://demo.localhost foo",
+            "-a Calculator",
+        ] {
+            assert!(!is_allowed_http_url(bad), "url should be rejected: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn sudoers_scripts_contain_zero_wildcards_and_no_fixed_tmp_paths() {
+        for rel in ["scripts/macos/install-sudoers.sh", "scripts/linux/install-sudoers.sh"] {
+            let content = fs::read_to_string(rel).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+            for line in content.lines() {
+                if line.contains("NOPASSWD:") {
+                    assert!(
+                        !line.contains('*'),
+                        "{rel} contains wildcard in sudoers rule: {line}"
+                    );
+                }
+            }
+            assert!(!content.contains("RULES=/tmp/localman-sudoers"), "{rel} uses fixed /tmp path");
+            assert!(!content.contains("/tmp/localman_hosts"), "{rel} references /tmp/localman_hosts");
+            assert!(!content.contains("/tmp/localman_vhost_"), "{rel} references /tmp/localman_vhost_");
+        }
+    }
+
+    #[test]
+    fn clear_log_rejects_non_apache_paths() {
+        let dir = crate::domain::test_util::TmpDir::new("unix-log-sec");
+        dir.write("secret.log", "data");
+        let p = dir.0.join("secret.log");
+        let err = clear_log(&p.to_string_lossy()).unwrap_err();
+        assert!(err.contains("non-Apache"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn database_rs_has_no_cmdline_password_flag() {
+        let content = fs::read_to_string("src/domain/database.rs").unwrap();
+        assert!(!content.contains("-p{password}"), "found -p{{password}} in database.rs");
+        assert!(!content.contains("-p{admin_pw}"), "found -p{{admin_pw}} in database.rs");
     }
 }

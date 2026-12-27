@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::database::DbEngine;
+use super::database::{DbEngine, validate_db_name};
 use crate::i18n::{tr, trf};
 use super::project::{ProjectType, VhostProject};
 use super::transfer::{
@@ -206,11 +206,19 @@ fn start_socket_only(data_dir: &Path) -> Result<bool, String> {
     Err(trf("MAMP MySQL을 띄우지 못했습니다. 로그: {0}", &[&format!("{MAMP_ROOT}/logs/mysql_error.log")]))
 }
 
-/// 우리가 띄운 MAMP MySQL 을 내린다 (비밀번호 없이 pid 로 정상 종료 신호를 보낸다)
+/// PID 파일 문자열에서 안전한 양의 정수 PID(> 1)만 파싱한다 (-1, 0, 1, 비숫자 차단).
+fn parse_safe_pid(raw: &str) -> Option<u32> {
+    raw.trim().parse::<u32>().ok().filter(|&n| n > 1)
+}
+
+/// 우리가 띄운 MAMP MySQL 을 내린다 (비밀번호 없이 검증된 pid 로 정상 종료 신호를 보낸다)
 fn stop_ours() {
     let pid = Path::new(MAMP_ROOT).join("tmp/mysql/localman-dump.pid");
     if let Ok(p) = fs::read_to_string(&pid) {
-        let _ = Command::new("kill").args(["-TERM", p.trim()]).status();
+        let Some(pid_num) = parse_safe_pid(&p) else {
+            return;
+        };
+        let _ = Command::new("kill").args(["-TERM", "--", &pid_num.to_string()]).status();
         for _ in 0..60 {
             if !alive() {
                 break;
@@ -239,10 +247,14 @@ fn dump_to_dir(work: &Path, info: &MampInfo, opts: &MampExport, progress: &impl 
         let dump_all = (|| -> Result<(), String> {
             fs::create_dir_all(work.join("databases").join(engine_dir(DbEngine::MariaDb))).map_err(|e| e.to_string())?;
             for (i, db) in opts.databases.iter().enumerate() {
+                if let Err(e) = validate_db_name(db) {
+                    log.push(format!("✗ DB {db}: {e}"));
+                    continue;
+                }
                 progress(trf("DB 덤프 {0}/{1} · {2}", &[&(i + 1), &opts.databases.len(), db]));
                 let rel = format!("databases/{}/{db}.sql", engine_dir(DbEngine::MariaDb));
                 let out = mamp_mysql("mysqldump", &opts.user, &opts.password)
-                    .args(["--single-transaction", "--routines", "--triggers", "--default-character-set=utf8mb4", db])
+                    .args(["--single-transaction", "--routines", "--triggers", "--default-character-set=utf8mb4", "--", db])
                     .output()
                     .map_err(|e| e.to_string())?;
                 if out.status.success() {
@@ -356,6 +368,14 @@ mod tests {
     fn decodes_mysql_dirnames() {
         assert_eq!(decode_db_dirname("my@002ddb"), "my-db");
         assert_eq!(decode_db_dirname("plain_db"), "plain_db");
+    }
+
+    #[test]
+    fn parse_safe_pid_rejects_invalid_and_broadcast_pids() {
+        assert_eq!(parse_safe_pid("12345\n"), Some(12345));
+        for bad in ["", "0", "1", "-1", "-99", "abc", "123 456"] {
+            assert!(parse_safe_pid(bad).is_none(), "pid should be rejected: {bad:?}");
+        }
     }
 }
 

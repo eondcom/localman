@@ -50,15 +50,9 @@ struct Meta {
     not_after: i64,
 }
 
-/// 비밀 키 파일은 소유자만 읽게 쓴다.
+/// 비밀 키 파일은 생성 시점부터 소유자만 읽도록(0600, O_EXCL) 원자적으로 쓴다.
 fn write_private(path: &Path, data: &str) -> Result<(), String> {
-    fs::write(path, data).map_err(|e| trf("{0} 쓰기 실패: {1}", &[&path.display(), &e]))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    super::write_atomic_private(path, data.as_bytes())
 }
 
 fn ca_params(common_name: &str, not_after: OffsetDateTime) -> CertificateParams {

@@ -200,6 +200,55 @@ pub struct Entry {
     pub mtime: u64,
 }
 
+/// 원격 SFTP 디렉토리 항목 이름이 단일 안전 세그먼트인지 검증한다 (/, \, NUL, .. 차단).
+pub(crate) fn valid_remote_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', '\0'])
+}
+
+/// 원격 상대 경로가 local 루트 내부에 안전하게 매핑되고 심볼릭 링크를 타지 않는지 검증한다.
+pub(crate) fn safe_local_target(local: &Path, rel: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    if rel.is_empty() || rel.contains(['\\', '\0']) {
+        return Err(format!("invalid remote relative path: {rel}"));
+    }
+    let p = Path::new(rel);
+    if !p.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(format!("path traversal rejected in SFTP path: {rel}"));
+    }
+    std::fs::create_dir_all(local).map_err(|e| e.to_string())?;
+    let root_canon = std::fs::canonicalize(local).map_err(|e| e.to_string())?;
+    let comps: Vec<_> = p.components().collect();
+    let mut cur = root_canon.clone();
+    for comp in &comps[..comps.len() - 1] {
+        cur.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("refusing to traverse symlink directory: {}", cur.display()));
+                }
+                if !meta.is_dir() {
+                    return Err(format!("parent path is not a directory: {}", cur.display()));
+                }
+            }
+            Err(_) => {
+                std::fs::create_dir(&cur).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    let parent_canon = std::fs::canonicalize(&cur).map_err(|e| e.to_string())?;
+    if !parent_canon.starts_with(&root_canon) {
+        return Err("SFTP target escapes local project root".into());
+    }
+    let dest = parent_canon.join(comps.last().unwrap().as_os_str());
+    if std::fs::symlink_metadata(&dest).ok().is_some_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("refusing to overwrite symlink target: {}", dest.display()));
+    }
+    Ok(dest)
+}
+
 /// 서버 파일 목록. 폴더 목록을 한 단계씩 16개까지 동시에 읽는다 (한 번에 하나씩 읽으면 왕복 시간이 쌓여 느리다).
 async fn list_remote(sftp: &SftpSession, root: &str, excludes: &[String], progress: &ProgressFn) -> Result<Vec<Entry>, String> {
     let mut out = Vec::new();
@@ -218,6 +267,9 @@ async fn list_remote(sftp: &SftpSession, root: &str, excludes: &[String], progre
                     let name = e.file_name();
                     if name == "." || name == ".." {
                         continue;
+                    }
+                    if !valid_remote_entry_name(&name) {
+                        return Err(format!("unsafe remote SFTP entry name rejected: {name}"));
                     }
                     let rel = if dir.is_empty() { name } else { format!("{dir}/{name}") };
                     let m = e.metadata();
@@ -270,8 +322,8 @@ fn same(a: &Entry, size: u64, mtime: u64) -> bool {
 // ── 받기 / 올리기 ───────────────────────────────────────────────────────
 
 async fn download(sftp: &SftpSession, root: &str, local: &Path, e: &Entry) -> Result<u64, String> {
-    let dest = local.join(&e.rel);
-    // 이름 뒤에 붙인다 — 확장자만 바꾸면 a.php·a.txt 를 동시에 받을 때 임시 파일이 겹친다
+    let dest = safe_local_target(local, &e.rel)?;
+    // 이름 뒤에 붙인다 - 확장자만 바꾸면 a.php, a.txt 를 동시에 받을 때 임시 파일이 겹친다
     let tmp = PathBuf::from(format!("{}.localman-part", dest.display()));
     let mut f = sftp.open(format!("{root}/{}", e.rel)).await.map_err(|err| trf("{0} 받기 실패: {1}", &[&e.rel, &err]))?;
     let mut out = tokio::fs::File::create(&tmp).await.map_err(|err| trf("{0}: {1}", &[&tmp.display(), &err]))?;
@@ -344,11 +396,9 @@ pub fn pull(t: &DeployTarget, local: &Path, excludes: Vec<String>, dry_run: bool
         if dry_run {
             return Ok((names, s.root, total));
         }
-        // 폴더를 먼저 만들고 8개씩 동시에 받는다
+        // 폴더를 먼저 안전하게 검증/생성하고 8개씩 동시에 받는다
         for e in &todo {
-            if let Some(dir) = local.join(&e.rel).parent() {
-                std::fs::create_dir_all(dir).map_err(|err| trf("{0}: {1}", &[&dir.display(), &err]))?;
-            }
+            safe_local_target(&local, &e.rel)?;
         }
         transfer_all(&todo, "받는 중 {0}/{1}개 · {2} / {3}", &progress, |e| download(&s.sftp, &s.root, &local, e)).await?;
         Ok((names, s.root, total))
@@ -407,6 +457,25 @@ mod tests {
         assert!(excluded("x/node_modules", true, &pats));
         assert!(excluded(".env", false, &pats));
         assert!(!excluded("index.php", false, &pats));
+    }
+
+    #[test]
+    fn rejects_malicious_sftp_entry_names_and_symlink_escapes() {
+        assert!(valid_remote_entry_name("index.php"));
+        for bad in ["", ".", "..", "../../.ssh/authorized_keys", "a/b", "a\\b", "a\0b"] {
+            assert!(!valid_remote_entry_name(bad), "entry name should be rejected: {bad:?}");
+        }
+
+        let root = crate::domain::test_util::TmpDir::new("sftp-sec-root");
+        let outside = crate::domain::test_util::TmpDir::new("sftp-sec-out");
+        assert!(safe_local_target(&root.0, "../../.ssh/authorized_keys").is_err());
+        assert!(safe_local_target(&root.0, "/etc/passwd").is_err());
+        assert!(safe_local_target(&root.0, "sub/ok.php").is_ok());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside.0, root.0.join("linkdir")).unwrap();
+            assert!(safe_local_target(&root.0, "linkdir/pwn.php").is_err());
+        }
     }
 }
 

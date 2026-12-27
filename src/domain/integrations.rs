@@ -42,40 +42,25 @@ pub fn ensure_pma_site(tool: PmaTool) -> Result<String, String> {
     Ok(format!("http://{}", pma.domain))
 }
 
-/// <데이터 폴더>/pma/index.php 에 Adminer. 최신판을 받고, 못 받으면 앱에 넣어 둔 판을 쓴다.
+/// <데이터 폴더>/pma/index.php 에 검증된 내장 Adminer 번들을 설치한다.
 fn ensure_adminer() -> Result<PathBuf, String> {
     let dir = data_root().join("pma");
     fs::create_dir_all(&dir).map_err(|e| trf("pma 디렉토리 생성 실패: {0}", &[&e]))?;
     let index = dir.join("index.php");
-    if !index.exists() && download_adminer(&index).is_err() {
-        fs::write(&index, BUNDLED_ADMINER).map_err(|e| e.to_string())?;
+    if !index.exists() {
+        super::write_atomic(&index, BUNDLED_ADMINER)?;
     }
     Ok(dir)
 }
 
-/// adminer.org에서 최신 Adminer를 내려받아 dest에 저장한다(curl 우선, 실패 시 wget).
-fn download_adminer(dest: &Path) -> Result<(), String> {
-    let url = "https://www.adminer.org/latest.php";
-    let dest_str = dest.to_str().ok_or_else(|| tr("경로 변환 실패").to_string())?;
-
-    let curl = std::process::Command::new("curl")
-        .args(["-fsSL", url, "-o", dest_str])
-        .output();
-    if let Ok(o) = curl {
-        if o.status.success() && dest.exists() {
-            return Ok(());
-        }
+/// 내려받은 바이트의 SHA-256 해시를 기대값(16진수 문자열)과 검증한다.
+pub(crate) fn verify_sha256(data: &[u8], expected_hex: &str) -> Result<(), String> {
+    let expected = expected_hex.split_whitespace().next().unwrap_or("").to_lowercase();
+    let actual = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(data));
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) || expected != actual {
+        return Err(tr("phpMyAdmin 체크섬이 맞지 않아 설치를 멈췄습니다.").to_string());
     }
-    let wget = std::process::Command::new("wget")
-        .args(["-q", url, "-O", dest_str])
-        .output();
-    if let Ok(o) = wget {
-        if o.status.success() && dest.exists() {
-            return Ok(());
-        }
-    }
-    let _ = fs::remove_file(dest);
-    Err(tr("Adminer 다운로드 실패 (curl/wget·인터넷 연결 확인)").to_string())
+    Ok(())
 }
 
 fn curl_bytes(url: &str) -> Result<Vec<u8>, String> {
@@ -117,11 +102,7 @@ fn ensure_phpmyadmin() -> Result<PathBuf, String> {
         let url = format!("https://files.phpmyadmin.net/phpMyAdmin/{version}/{name}.tar.gz");
         let data = curl_bytes(&url)?;
         let sums = String::from_utf8_lossy(&curl_bytes(&format!("{url}.sha256"))?).to_string();
-        let expected = sums.split_whitespace().next().unwrap_or("").to_lowercase();
-        let actual = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&data));
-        if expected.is_empty() || expected != actual {
-            return Err(tr("phpMyAdmin 체크섬이 맞지 않아 설치를 멈췄습니다.").to_string());
-        }
+        verify_sha256(&data, &sums)?;
         fs::create_dir_all(&base).map_err(|e| e.to_string())?;
         // tar 크레이트는 폴더 밖으로 나가는 경로(..)를 풀지 않는다
         tar::Archive::new(flate2::read::GzDecoder::new(data.as_slice()))
@@ -144,7 +125,7 @@ fn write_phpmyadmin_config(root: &Path) -> Result<(), String> {
     let tmp = root.join("tmp");
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let php = format!(
-        "<?php\n// localman 이 만든 설정 — pma.localhost (이 PC 에서만 열린다)\n\
+        "<?php\n// localman 이 만든 설정 - pma.localhost (이 PC 에서만 열린다)\n\
          $cfg['blowfish_secret'] = '{secret}';\n\
          $i = 1;\n\
          $cfg['Servers'][$i]['auth_type'] = 'cookie';\n\
@@ -153,6 +134,20 @@ fn write_phpmyadmin_config(root: &Path) -> Result<(), String> {
          $cfg['TempDir'] = '{}';\n",
         tmp.display()
     );
-    fs::write(&conf, php).map_err(|e| e.to_string())
+    super::write_atomic_private(&conf, php.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_sha256_rejects_mismatch_and_empty() {
+        let data = b"hello localman";
+        let good = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(data));
+        assert!(verify_sha256(data, &format!("{good}  file.tar.gz")).is_ok());
+        assert!(verify_sha256(data, "0000000000000000000000000000000000000000000000000000000000000000").is_err());
+        assert!(verify_sha256(data, "").is_err());
+    }
 }
 

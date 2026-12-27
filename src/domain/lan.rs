@@ -422,17 +422,100 @@ fn needs_file(dest: &Path, e: &FileEntry, overwrite: bool) -> Result<bool, Strin
     }
 }
 
+/// 받을 프로젝트 ID를 단일 안전 경로 세그먼트로 정제한다.
+fn sanitize_received_id(id: &str) -> String {
+    let clean: String = id
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+        .take(63)
+        .collect();
+    let trimmed = clean.trim_matches('-');
+    if trimmed.is_empty() {
+        "project".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// 받을 프로젝트 폴더. 보내는 쪽 홈 기준 경로를 이 PC 홈으로 바꾸고,
-/// 결과가 이 PC 홈 밖이면 ~/localman-received/<id> 로 받는다(시스템 경로에 쓰지 않는다).
+/// 상위 경로(..)가 있거나 이 PC 홈 밖이면 ~/localman-received/<safe_id> 로 받는다.
 fn dest_root(src_root: &str, sender_home: &str, my_home: &str, id: &str) -> PathBuf {
     let mapped = remap_path(src_root, sender_home, my_home);
     let home = Path::new(my_home);
     let p = Path::new(&mapped);
-    if !my_home.is_empty() && p.starts_with(home) && p != home {
+    let has_parent_dir = p.components().any(|c| matches!(c, Component::ParentDir));
+    if !my_home.is_empty() && p.is_absolute() && !has_parent_dir && p.starts_with(home) && p != home {
         p.to_path_buf()
     } else {
-        home.join("localman-received").join(id)
+        home.join("localman-received").join(sanitize_received_id(id))
     }
+}
+
+/// 심볼릭 링크 대상이 절대 경로이거나 프로젝트 루트 밖으로 탈출하는지 검사한다.
+fn safe_symlink_target(rel: &Path, link: &str) -> bool {
+    if link.is_empty() || link.contains('\0') {
+        return false;
+    }
+    let link_path = Path::new(link);
+    if link_path.is_absolute() {
+        return false;
+    }
+    // 링크가 놓일 부모 디렉토리의 루트 대비 깊이에서 시작해 link 의 각 컴포넌트를 추적한다.
+    let mut depth: isize = rel.parent().map(|p| p.components().count() as isize).unwrap_or(0);
+    for comp in link_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+/// dest_canon 하위의 상대 경로가 중간 심볼릭 링크 없이 안전하게 dest_canon 안에 머무르는지 보장한다.
+fn ensure_within_dest(dest_canon: &Path, rel: &Path) -> Result<PathBuf, String> {
+    if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err("invalid relative path".into());
+    }
+    let mut cur = dest_canon.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    if comps.is_empty() {
+        return Err("empty relative path".into());
+    }
+    for comp in &comps[..comps.len() - 1] {
+        cur.push(comp.as_os_str());
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("refusing to traverse symlink directory: {}", cur.display()));
+                }
+                if !meta.is_dir() {
+                    return Err(format!("parent is not a directory: {}", cur.display()));
+                }
+            }
+            Err(_) => {
+                fs::create_dir(&cur).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    let parent_canon = fs::canonicalize(&cur).map_err(|e| e.to_string())?;
+    if !parent_canon.starts_with(dest_canon) {
+        return Err("target parent escapes destination root".into());
+    }
+    let target = parent_canon.join(comps.last().unwrap().as_os_str());
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to overwrite symlink target: {}", target.display()));
+        }
+    }
+    Ok(target)
 }
 
 // ── 보내기 ────────────────────────────────────────────────────────────
@@ -462,7 +545,8 @@ pub fn send(addr: SocketAddr, code: &str, plan: SendPlan, ev: impl Fn(LanEvent))
     }
 
     ev(LanEvent::Status(tr("설정·DB를 묶는 중…").into()));
-    let bundle_path = std::env::temp_dir().join(format!("localman-lan-{}-{}.tar.gz", std::process::id(), now()));
+    let (bundle_path, bundle_file) = super::create_private_temp_file("lan", ".tar.gz")?;
+    drop(bundle_file);
     let export_summary = export_bundle(
         &bundle_path,
         &ExportOptions {
@@ -673,6 +757,7 @@ fn session(mut ch: Channel, hello: Msg, opts: &ReceiveOptions, ev: &impl Fn(LanE
             Msg::Files { project, root, entries } => {
                 let dest = dest_root(&root, &sender_home, &my_home, &project);
                 fs::create_dir_all(&dest).map_err(|e| trf("{0} 만들기 실패: {1}", &[&dest.display(), &e]))?;
+                let dest_canon = fs::canonicalize(&dest).map_err(|e| e.to_string())?;
                 let mut need: Vec<u32> = Vec::new();
                 let mut notes: Vec<String> = Vec::new();
                 for (i, e) in entries.iter().enumerate() {
@@ -680,12 +765,19 @@ fn session(mut ch: Channel, hello: Msg, opts: &ReceiveOptions, ev: &impl Fn(LanE
                         notes.push(trf("{0}: 허용되지 않는 경로라 건너뜀", &[&e.path]));
                         continue;
                     };
-                    let target = dest.join(&rel);
                     if let Some(link) = &e.link {
-                        if fs::symlink_metadata(&target).is_err() {
-                            if let Some(parent) = target.parent() {
-                                let _ = fs::create_dir_all(parent);
+                        if !safe_symlink_target(&rel, link) {
+                            notes.push(trf("{0}: 허용되지 않는 경로라 건너뜀", &[&e.path]));
+                            continue;
+                        }
+                        let target = match ensure_within_dest(&dest_canon, &rel) {
+                            Ok(t) => t,
+                            Err(_) => {
+                                notes.push(trf("{0}: 허용되지 않는 경로라 건너뜀", &[&e.path]));
+                                continue;
                             }
+                        };
+                        if fs::symlink_metadata(&target).is_err() {
                             #[cfg(unix)]
                             if let Err(err) = std::os::unix::fs::symlink(link, &target) {
                                 notes.push(trf("{0}: 링크 만들기 실패 ({1})", &[&e.path, &err]));
@@ -693,6 +785,13 @@ fn session(mut ch: Channel, hello: Msg, opts: &ReceiveOptions, ev: &impl Fn(LanE
                         }
                         continue;
                     }
+                    let target = match ensure_within_dest(&dest_canon, &rel) {
+                        Ok(t) => t,
+                        Err(_) => {
+                            notes.push(trf("{0}: 허용되지 않는 경로라 건너뜀", &[&e.path]));
+                            continue;
+                        }
+                    };
                     match needs_file(&target, e, opts.overwrite) {
                         Ok(true) => need.push(i as u32),
                         Ok(false) => {}
@@ -716,10 +815,8 @@ fn session(mut ch: Channel, hello: Msg, opts: &ReceiveOptions, ev: &impl Fn(LanE
                         return Err(tr("요청하지 않은 파일을 받았습니다.").into());
                     }
                     let e = &entries[index as usize];
-                    let target = dest.join(safe_rel(&e.path).unwrap());
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-                    }
+                    let rel = safe_rel(&e.path).ok_or_else(|| "invalid relative path".to_string())?;
+                    let target = ensure_within_dest(&dest_canon, &rel)?;
                     // 다 받은 뒤에 바꿔치기해서, 도중에 끊겨도 원래 파일이 깨지지 않게 한다
                     let part = target.with_file_name(format!(
                         ".{}.localman-part",
@@ -752,8 +849,7 @@ fn session(mut ch: Channel, hello: Msg, opts: &ReceiveOptions, ev: &impl Fn(LanE
                     Msg::Bundle { size } => size,
                     _ => return Err(tr("설정 묶음을 받지 못했습니다.").into()),
                 };
-                let path = std::env::temp_dir().join(format!("localman-recv-{}-{}.tar.gz", std::process::id(), now()));
-                let mut f = fs::File::create(&path).map_err(|e| e.to_string())?;
+                let (path, mut f) = super::create_private_temp_file("recv", ".tar.gz")?;
                 ch.recv_into(size, &mut f, |_| {})?;
                 break path;
             }
@@ -851,6 +947,26 @@ mod tests {
         // 홈 자체를 덮어쓰지 않는다
         assert_eq!(dest_root("/home/dell", "/home/dell", "/Users/eond", "x"),
             PathBuf::from("/Users/eond/localman-received/x"));
+        // .. 포함 경로와 악성 id 도 ~/localman-received 내부 안전 경로로 고정된다
+        let safe = dest_root("/home/a/../../etc", "/home/a", "/Users/b", "../../.ssh");
+        assert!(safe.starts_with(Path::new("/Users/b/localman-received")), "got {safe:?}");
+        assert!(!safe.components().any(|c| matches!(c, Component::ParentDir)));
+    }
+
+    #[test]
+    fn rejects_symlink_escape_and_symlink_dir_traversal() {
+        assert!(safe_symlink_target(Path::new("sub/a"), "../b"));
+        assert!(!safe_symlink_target(Path::new("escape"), "/Users/victim/.ssh"));
+        assert!(!safe_symlink_target(Path::new("a"), "../../etc/passwd"));
+        assert!(!safe_symlink_target(Path::new("sub/a"), "../../outside"));
+
+        let root = TmpDir::new("lan-sym-dest");
+        let outside = TmpDir::new("lan-sym-out");
+        let root_canon = fs::canonicalize(&root.0).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside.0, root_canon.join("escape")).unwrap();
+        assert!(ensure_within_dest(&root_canon, Path::new("escape/authorized_keys")).is_err());
+        assert!(ensure_within_dest(&root_canon, Path::new("safe/nested/file.txt")).is_ok());
     }
 
     #[test]

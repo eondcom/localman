@@ -10,7 +10,7 @@ use crate::domain::apache::{renew_certs, set_https};
 use crate::domain::settings::{LangMode, ThemeMode, data_dir, load_settings, save_settings};
 use crate::i18n::{self, Lang, tr};
 use crate::domain::tls::{ca_cert_path, ca_exists};
-use crate::platform::{ca_trusted, open_url, system_prefers_dark};
+use crate::platform::{ca_trusted, open_local_path, open_url, system_prefers_dark};
 
 #[derive(Debug, Clone)]
 pub enum SettingsMessage {
@@ -190,7 +190,7 @@ impl SettingsState {
                 Task::none()
             }
             SettingsMessage::OpenDataDir => {
-                open_url(&data_dir().to_string_lossy());
+                open_local_path(&data_dir());
                 Task::none()
             }
             SettingsMessage::ToggleKakaoQr => {

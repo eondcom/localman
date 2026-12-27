@@ -50,16 +50,13 @@ pub fn install_package_for(service: &str) -> Option<&'static str> {
     }
 }
 
+pub(crate) const PRIVILEGED_HELPER: &str = "/usr/local/libexec/localman-helper";
+
 pub fn install_service(service: &str) -> Result<(), String> {
     let package = install_package_for(service)
         .ok_or_else(|| trf("설치할 수 있는 서비스가 아닙니다: {0}", &[&service]))?;
 
-    let output = Command::new("sudo")
-        .args(["-n", "/usr/bin/apt-get", "install", "-y", package])
-        // apt의 대화형 질문이 GUI 작업 스레드를 무한히 붙잡지 않게 한다.
-        .env("DEBIAN_FRONTEND", "noninteractive")
-        .output()
-        .map_err(|error| error.to_string())?;
+    let output = super::run_privileged_helper(&["install-service", package], None)?;
 
     if output.status.success() {
         return Ok(());
@@ -98,13 +95,7 @@ pub fn php_module_ready() -> bool {
 
 pub fn install_tool(key: &str) -> Result<String, String> {
     let pkgs = tool_packages(key).ok_or_else(|| trf("설치할 수 있는 도구가 아닙니다: {0}", &[&key]))?;
-    let mut args = vec!["-n", "/usr/bin/apt-get", "install", "-y"];
-    args.extend(pkgs.iter());
-    let out = Command::new("sudo")
-        .args(&args)
-        .env("DEBIAN_FRONTEND", "noninteractive")
-        .output()
-        .map_err(|e| e.to_string())?;
+    let out = super::run_privileged_helper(&["install-tool", key], None)?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         if err.contains("password is required") {
@@ -120,12 +111,12 @@ pub fn install_tool(key: &str) -> Result<String, String> {
 }
 
 pub fn toggle_service(name: &str, start: bool) -> Result<(), String> {
+    if install_package_for(name).is_none() {
+        return Err(trf("알 수 없는 서비스: {0}", &[&name]));
+    }
     let action = if start { "start" } else { "stop" };
     eprintln!("[localman] 서비스 {action}: {name}");
-    let output = Command::new("sudo")
-        .args(["-n", "systemctl", action, name])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let output = super::run_privileged_helper(&["service", action, name], None)?;
 
     if output.status.success() {
         eprintln!("[localman] 서비스 {action} 완료: {name}");
@@ -145,6 +136,27 @@ const APACHE_LOG_DIR: &str = "/var/log/apache2";
 /// 프로젝트별 에러 로그 경로. vhost의 `ErrorLog ${APACHE_LOG_DIR}/{id}.error.log`와 일치한다.
 pub fn error_log_path(id: &str) -> String {
     format!("{APACHE_LOG_DIR}/{id}.error.log")
+}
+
+/// 경로가 허용된 Apache 에러 로그 디렉토리 내부의 `{id}.error.log` 정규 파일이면 `id`를 돌려준다.
+pub(crate) fn apache_error_log_id(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    if fs::symlink_metadata(p).ok().is_some_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let fname = p.file_name()?.to_str()?;
+    let id = fname.strip_suffix(".error.log")?;
+    if !super::is_valid_site_id(id) {
+        return None;
+    }
+    let parent = p.parent()?;
+    let parent_real = fs::canonicalize(parent).ok()?;
+    let expected_real = fs::canonicalize(APACHE_LOG_DIR).ok()?;
+    if parent_real == expected_real {
+        Some(id.to_string())
+    } else {
+        None
+    }
 }
 
 /// 프록시에 필요한 Apache 모듈을 보장한다.
@@ -183,13 +195,9 @@ fn ensure_modules(wanted: &[(&str, &[&str])], what: &str) -> Result<(), String> 
     }
 
     eprintln!("[localman] Apache 모듈 활성화 중: {}", needed.join(" "));
-    // a2enmod는 /usr/sbin에 위치
-    let mut args = vec!["-n", "/usr/sbin/a2enmod"];
+    let mut args = vec!["a2enmod"];
     args.extend(needed.iter());
-    let r = Command::new("sudo")
-        .args(&args)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let r = super::run_privileged_helper(&args, None)?;
     if !r.status.success() {
         let err = String::from_utf8_lossy(&r.stderr).to_string();
         eprintln!("[localman] a2enmod 실패: {err}");
@@ -201,10 +209,7 @@ fn ensure_modules(wanted: &[(&str, &[&str])], what: &str) -> Result<(), String> 
         ));
     }
     // 새 모듈(특히 ssl 의 Listen 443)은 reload 로 반영된다
-    let reload = Command::new("sudo")
-        .args(["-n", "systemctl", "reload", "apache2"])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let reload = super::run_privileged_helper(&["service", "reload", "apache2"], None)?;
     if !reload.status.success() {
         return Err(trf("Apache reload 실패: {0}", &[&String::from_utf8_lossy(&reload.stderr)]));
     }
@@ -212,7 +217,7 @@ fn ensure_modules(wanted: &[(&str, &[&str])], what: &str) -> Result<(), String> 
 }
 
 pub fn reload_web_server() {
-    let _ = Command::new("sudo").args(["-n", "systemctl", "reload", "apache2"]).output();
+    let _ = super::run_privileged_helper(&["service", "reload", "apache2"], None);
 }
 
 // ── 로컬 인증기관 신뢰 ─────────────────────────────────────────────────
@@ -230,10 +235,7 @@ pub fn ca_trusted(ca: &Path) -> bool {
 /// 리눅스 크롬·파이어폭스는 시스템 저장소를 보지 않아 따로 등록해야 한다.
 pub fn trust_ca(ca: &Path) -> Result<String, String> {
     let ca_str = ca.to_string_lossy().to_string();
-    let cp = Command::new("sudo")
-        .args(["-n", "cp", &ca_str, SYSTEM_CA_PATH])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let cp = super::run_privileged_helper(&["trust-ca"], None)?;
     if !cp.status.success() {
         return Err(format!(
             "{}\n{}",
@@ -241,7 +243,6 @@ pub fn trust_ca(ca: &Path) -> Result<String, String> {
             String::from_utf8_lossy(&cp.stderr).trim()
         ));
     }
-    let _ = Command::new("sudo").args(["-n", "update-ca-certificates"]).output();
 
     let home = dirs::home_dir().unwrap_or_default();
     let mut dbs = vec![home.join(".pki/nssdb")];
@@ -272,37 +273,15 @@ pub fn trust_ca(ca: &Path) -> Result<String, String> {
 
 /// vhost 설정을 sites-available에 쓰고 활성화한 뒤 Apache를 reload한다.
 pub fn write_site(id: &str, conf: &str) -> Result<(), String> {
+    if !super::is_valid_site_id(id) {
+        return Err(format!("invalid site id: {id}"));
+    }
     let conf_path = format!("/etc/apache2/sites-available/{id}.conf");
-    let enable_path = format!("/etc/apache2/sites-enabled/{id}.conf");
     eprintln!("[localman] vhost 파일 작성: {conf_path}");
 
-    let tmp_path = format!("/tmp/localman_vhost_{id}.conf");
-    fs::write(&tmp_path, conf).map_err(|e| trf("임시 파일 쓰기 실패: {0}", &[&e]))?;
-    let cp_out = Command::new("sudo")
-        .args(["cp", &tmp_path, &conf_path])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !cp_out.status.success() {
-        let err = String::from_utf8_lossy(&cp_out.stderr).to_string();
-        eprintln!("[localman] vhost cp 실패: {err}");
-        return Err(trf("vhost 파일 쓰기 실패: {0}", &[&err]));
-    }
-    let ln_out = Command::new("sudo")
-        .args(["ln", "-sf", &conf_path, &enable_path])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !ln_out.status.success() {
-        let err = String::from_utf8_lossy(&ln_out.stderr).trim().to_string();
-        return Err(trf("vhost 활성화(ln) 실패: {0}", &[&err]));
-    }
-    // reload 가 실패하면 설정 파일은 바뀌었어도 Apache 에 반영되지 않는다.
-    // 예전엔 종료 코드를 무시해서 "저장됐는데 반영이 안 되는" 상태가 조용히 생겼다.
-    let reload_out = Command::new("sudo")
-        .args(["systemctl", "reload", "apache2"])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !reload_out.status.success() {
-        let err = String::from_utf8_lossy(&reload_out.stderr).trim().to_string();
+    let out = super::run_privileged_helper(&["write-site", id], Some(conf.as_bytes()))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let configtest = Command::new("apache2ctl")
             .arg("configtest")
             .output()
@@ -314,16 +293,13 @@ pub fn write_site(id: &str, conf: &str) -> Result<(), String> {
 }
 
 pub fn remove_site(id: &str) -> Result<(), String> {
-    let conf_path = format!("/etc/apache2/sites-available/{id}.conf");
-    let enable_path = format!("/etc/apache2/sites-enabled/{id}.conf");
-    Command::new("sudo")
-        .args(["rm", "-f", &conf_path, &enable_path])
-        .output()
-        .map_err(|e| e.to_string())?;
-    Command::new("sudo")
-        .args(["systemctl", "reload", "apache2"])
-        .output()
-        .map_err(|e| e.to_string())?;
+    if !super::is_valid_site_id(id) {
+        return Err(format!("invalid site id: {id}"));
+    }
+    let out = super::run_privileged_helper(&["remove-site", id], None)?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
     Ok(())
 }
 
@@ -425,9 +401,21 @@ pub fn system_language() -> String {
         .unwrap_or_default()
 }
 
-/// 기본 브라우저로 URL을 연다.
+/// 기본 브라우저로 http/https URL만 연다.
 pub fn open_url(url: &str) {
+    if !super::is_allowed_http_url(url) {
+        eprintln!("[localman] 차단된 URL 스킴: {url}");
+        return;
+    }
     let _ = Command::new("xdg-open").arg(url).spawn();
+}
+
+/// 존재하는 로컬 파일 또는 폴더를 기본 앱으로 연다.
+pub fn open_local_path(path: &Path) {
+    let Ok(canon) = fs::canonicalize(path) else {
+        return;
+    };
+    let _ = Command::new("xdg-open").arg(canon).spawn();
 }
 
 /// 중복 실행 방지: abstract unix socket을 잠금으로 사용 (프로세스 종료 시 커널이 자동 해제)

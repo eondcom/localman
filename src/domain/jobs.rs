@@ -35,13 +35,32 @@ fn domain() -> String {
 }
 
 fn plist_get(path: &Path, key: &str, fmt: &str) -> Option<String> {
-    let o = Command::new("plutil").args(["-extract", key, fmt, "-o", "-"]).arg(path).output().ok()?;
+    let o = Command::new("plutil").args(["-extract", key, fmt, "-o", "-", "--"]).arg(path).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-/// Label 은 파일 이름·launchctl 인자로 쓰이므로 안전한 글자만 허용한다
-fn safe_label(l: &str) -> bool {
-    !l.is_empty() && l.len() <= 128 && l.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+/// Label 은 파일 이름과 launchctl 인자로 쓰이므로 안전한 글자만 허용한다 (선두 `.`/`-` 금지).
+pub(crate) fn safe_label(l: &str) -> bool {
+    !l.is_empty()
+        && l.len() <= 128
+        && !l.starts_with('.')
+        && !l.starts_with('-')
+        && !l.contains("..")
+        && l.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// ops 폴더 안의 plist 파일이 심볼릭 링크로 외부 파일을 가리키지 않는지 검증한다.
+fn verified_ops_plist(ops_dir: &Path, path: &Path) -> Option<PathBuf> {
+    if std::fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let ops_canon = std::fs::canonicalize(ops_dir).ok()?;
+    let file_canon = std::fs::canonicalize(path).ok()?;
+    if file_canon.starts_with(&ops_canon) && file_canon.is_file() {
+        Some(file_canon)
+    } else {
+        None
+    }
 }
 
 /// StartCalendarInterval(사전 하나 또는 배열)을 "HH:MM · HH:MM" 으로
@@ -85,13 +104,17 @@ fn parse_last_exit(t: &str) -> Option<i32> {
 }
 
 pub fn list_jobs(project_path: &str) -> Vec<Job> {
-    let Ok(rd) = std::fs::read_dir(Path::new(project_path).join("ops")) else { return vec![] };
+    let ops_dir = Path::new(project_path).join("ops");
+    let Ok(rd) = std::fs::read_dir(&ops_dir) else { return vec![] };
     let mut out = vec![];
     for e in rd.flatten() {
         let p = e.path();
         if p.extension().and_then(|x| x.to_str()) != Some("plist") {
             continue;
         }
+        let Some(p) = verified_ops_plist(&ops_dir, &p) else {
+            continue;
+        };
         let Some(label) = plist_get(&p, "Label", "raw").filter(|l| safe_label(l)) else { continue };
         let printed = Command::new("launchctl").args(["print", &format!("{}/{label}", domain())]).output().ok();
         let text = printed.as_ref().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string());
@@ -114,8 +137,17 @@ fn find(project_path: &str, label: &str) -> Result<Job, String> {
 }
 
 pub fn set_job(project_path: &str, label: &str, enabled: bool) -> Result<(), String> {
+    if !safe_label(label) {
+        return Err("invalid job label".into());
+    }
     let job = find(project_path, label)?;
+    let ops_dir = Path::new(project_path).join("ops");
+    let verified_src = verified_ops_plist(&ops_dir, &job.source)
+        .ok_or_else(|| "refusing symlink or out-of-tree job plist".to_string())?;
     let dst = agents_dir().join(format!("{label}.plist"));
+    if std::fs::symlink_metadata(&dst).ok().is_some_and(|m| m.file_type().is_symlink()) {
+        return Err("refusing symlink destination in LaunchAgents".into());
+    }
     // 켜든 끄든 먼저 내린다 (이미 올라가 있으면 plist 변경을 반영하려고)
     let _ = Command::new("launchctl").args(["bootout", &format!("{}/{label}", domain())]).output();
     if !enabled {
@@ -123,7 +155,7 @@ pub fn set_job(project_path: &str, label: &str, enabled: bool) -> Result<(), Str
         return Ok(());
     }
     std::fs::create_dir_all(agents_dir()).map_err(|e| e.to_string())?;
-    std::fs::copy(&job.source, &dst).map_err(|e| e.to_string())?;
+    std::fs::copy(&verified_src, &dst).map_err(|e| e.to_string())?;
     let o = Command::new("launchctl").args(["bootstrap", &domain()]).arg(&dst).output().map_err(|e| e.to_string())?;
     if !o.status.success() {
         return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
@@ -154,6 +186,23 @@ mod tests {
         assert!(!safe_label("a/b"));
         assert!(!safe_label("x; rm"));
         assert!(!safe_label(""));
+        assert!(!safe_label("../evil"));
+        assert!(!safe_label(".hidden"));
+        assert!(!safe_label("-flag"));
+    }
+
+    #[test]
+    fn rejects_symlink_ops_plist() {
+        let proj = crate::domain::test_util::TmpDir::new("jobs-sym-proj");
+        let outside = crate::domain::test_util::TmpDir::new("jobs-sym-out");
+        proj.mkdir("ops");
+        outside.write("evil.plist", "<plist/>");
+        #[cfg(unix)]
+        {
+            let link = proj.0.join("ops/evil.plist");
+            std::os::unix::fs::symlink(outside.0.join("evil.plist"), &link).unwrap();
+            assert!(verified_ops_plist(&proj.0.join("ops"), &link).is_none());
+        }
     }
 
     #[test]
