@@ -306,83 +306,86 @@ verify_ca_pem_file() {
         return 1
     fi
 
-    # 2) Strict DER extension OID allowlist via asn1parse (rejects nsComment and any other extension)
-    local asn1
+    # 2) Strict DER extension OID allowlist + critical flag + exact extnValue offset extraction via asn1parse.
+    # Zero text parsing of -text or -ext output: compares exact raw DER bytes of BasicConstraints and NameConstraints.
+    local asn1 ext_meta
     if ! asn1=$("$OPENSSL" asn1parse -in "$tmp" 2>/dev/null); then
         echo "failed to parse X.509 ASN.1 structure" >&2
         return 1
     fi
-    if ! printf '%s\n' "$asn1" | awk '
+    if ! ext_meta=$(printf '%s\n' "$asn1" | awk '
         /d=2 .*cont \[ 3 \]/ { in_ext = 1; next }
         in_ext && /d=2 / { in_ext = 0 }
+        in_ext && /d=4 .*SEQUENCE/ {
+            cur_oid = ""
+            cur_crit = 0
+            next
+        }
         in_ext && /d=5 .*OBJECT/ {
             sub(/^.*OBJECT[[:space:]]*:/, "")
             gsub(/^[[:space:]]+|[[:space:]]+$/, "")
-            if ($0 == "X509v3 Basic Constraints" || $0 == "2.5.29.19") {
-                has_bc = 1
-            } else if ($0 == "X509v3 Name Constraints" || $0 == "2.5.29.30") {
-                has_nc = 1
-            } else if ($0 == "X509v3 Key Usage" || $0 == "2.5.29.15" \
-                || $0 == "X509v3 Subject Key Identifier" || $0 == "2.5.29.14" \
-                || $0 == "X509v3 Authority Key Identifier" || $0 == "2.5.29.35") {
+            cur_oid = $0
+            if (cur_oid == "X509v3 Basic Constraints" || cur_oid == "2.5.29.19") {
+                bc_count++
+            } else if (cur_oid == "X509v3 Name Constraints" || cur_oid == "2.5.29.30") {
+                nc_count++
+            } else if (cur_oid == "X509v3 Key Usage" || cur_oid == "2.5.29.15" \
+                || cur_oid == "X509v3 Subject Key Identifier" || cur_oid == "2.5.29.14" \
+                || cur_oid == "X509v3 Authority Key Identifier" || cur_oid == "2.5.29.35") {
                 # allowed
             } else {
                 bad = 1
             }
+            next
         }
-        END { exit((has_bc && has_nc && !bad) ? 0 : 1) }
-    '; then
-        echo "certificate contains disallowed or missing X.509 extensions" >&2
-        return 1
-    fi
-
-    # 3) Per-extension basicConstraints check (CA:TRUE, pathlen:0)
-    local bc_ext
-    if ! bc_ext=$("$OPENSSL" x509 -in "$tmp" -noout -ext basicConstraints 2>/dev/null); then
-        echo "missing basicConstraints extension" >&2
-        return 1
-    fi
-    if ! printf '%s\n' "$bc_ext" | awk '
-        NR == 1 { if ($0 !~ /^X509v3 Basic Constraints:/) exit 1; next }
-        {
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "")
-            if ($0 == "") next
-            lines++
-            if ($0 != "CA:TRUE, pathlen:0") exit 1
+        in_ext && /d=5 .*BOOLEAN/ {
+            if ($0 ~ /:255$/) cur_crit = 1
+            next
         }
-        END { exit(lines == 1 ? 0 : 1) }
-    '; then
-        echo "basicConstraints must be strictly CA:TRUE, pathlen:0" >&2
-        return 1
-    fi
-
-    # 4) Per-extension nameConstraints check (Permitted: strictly DNS:localhost only; Excluded: IPv4+IPv6 all)
-    local nc_ext
-    if ! nc_ext=$("$OPENSSL" x509 -in "$tmp" -noout -ext nameConstraints 2>/dev/null); then
-        echo "missing nameConstraints extension" >&2
-        return 1
-    fi
-    if ! printf '%s\n' "$nc_ext" | awk '
-        NR == 1 { if ($0 !~ /^X509v3 Name Constraints:/) exit 1; next }
-        {
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "")
-            if ($0 == "") next
-            if ($0 == "Permitted:") { section = "perm"; next }
-            if ($0 == "Excluded:") { section = "excl"; next }
-            if (section == "perm") {
-                perm_count++
-                if ($0 == "DNS:localhost") { has_localhost = 1 } else { bad = 1 }
-            } else if (section == "excl") {
-                if ($0 == "IP:0.0.0.0/0.0.0.0") { has_v4_excl = 1 }
-                else if ($0 == "IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0" || $0 == "IP:::/::") { has_v6_excl = 1 }
-                else { bad = 1 }
-            } else {
-                bad = 1
+        in_ext && /d=5 .*OCTET STRING/ {
+            split($1, a, ":")
+            if (cur_oid == "X509v3 Basic Constraints" || cur_oid == "2.5.29.19") {
+                bc_off = a[1]
+                bc_crit = cur_crit
+            } else if (cur_oid == "X509v3 Name Constraints" || cur_oid == "2.5.29.30") {
+                nc_off = a[1]
+                nc_crit = cur_crit
             }
+            next
         }
-        END { exit((!bad && perm_count == 1 && has_localhost && has_v4_excl && has_v6_excl) ? 0 : 1) }
-    '; then
-        echo "nameConstraints must permit strictly DNS:localhost and exclude all IPv4/IPv6" >&2
+        END {
+            if (bad || bc_count != 1 || nc_count != 1 || bc_off == "" || nc_off == "" || bc_crit != 1 || nc_crit != 1) {
+                exit 1
+            }
+            printf "%s %s\n", bc_off, nc_off
+        }
+    '); then
+        echo "certificate contains disallowed, non-critical, duplicate, or missing X.509 extensions" >&2
+        return 1
+    fi
+
+    local bc_off nc_off bc_hex nc_hex
+    read -r bc_off nc_off <<< "$ext_meta"
+    if [[ ! "$bc_off" =~ ^[0-9]+$ ]] || [[ ! "$nc_off" =~ ^[0-9]+$ ]]; then
+        echo "invalid extension DER offsets" >&2
+        return 1
+    fi
+
+    # 3) Exact byte-for-byte DER hex match for BasicConstraints: SEQUENCE { BOOLEAN TRUE, INTEGER 0 }
+    local expected_bc_hex="30060101ff020100"
+    bc_hex=$("$OPENSSL" asn1parse -in "$tmp" -strparse "$bc_off" -noout -out - 2>/dev/null | od -An -tx1 | tr -d '[:space:]')
+    if [ "$bc_hex" != "$expected_bc_hex" ]; then
+        echo "basicConstraints DER bytes mismatch: got $bc_hex" >&2
+        return 1
+    fi
+
+    # 4) Exact byte-for-byte DER hex match for NameConstraints:
+    #    Permitted: [DNS:localhost]
+    #    Excluded:  [IP:0.0.0.0/0.0.0.0, IP:::/::]
+    local expected_nc_hex="3041a00d300b82096c6f63616c686f7374a130300a87080000000000000000302287200000000000000000000000000000000000000000000000000000000000000000"
+    nc_hex=$("$OPENSSL" asn1parse -in "$tmp" -strparse "$nc_off" -noout -out - 2>/dev/null | od -An -tx1 | tr -d '[:space:]')
+    if [ "$nc_hex" != "$expected_nc_hex" ]; then
+        echo "nameConstraints DER bytes mismatch" >&2
         return 1
     fi
     return 0
@@ -430,8 +433,8 @@ install_site_cert_from_stdin() {
     awk '/^-----BEGIN CERTIFICATE-----$/{f=1} f{print} /^-----END CERTIFICATE-----$/{f=0}' "$raw" > "$cert_tmp"
     awk '/^-----BEGIN (PRIVATE KEY|EC PRIVATE KEY|RSA PRIVATE KEY)-----$/{f=1} f{print} /^-----END (PRIVATE KEY|EC PRIVATE KEY|RSA PRIVATE KEY)-----$/{f=0}' "$raw" > "$key_tmp"
 
-    # Verify cert is signed by root-owned LocalMan CA and matches the requested domain
-    if ! "$OPENSSL" verify -CAfile "$CA_DST" -verify_hostname "$domain" "$cert_tmp" >/dev/null 2>&1; then
+    # Verify cert is signed ONLY by root-owned LocalMan CA (no system store fallback) and matches the requested domain
+    if ! "$OPENSSL" verify -no-CApath -no-CAstore -CAfile "$CA_DST" -verify_hostname "$domain" "$cert_tmp" >/dev/null 2>&1; then
         echo "site certificate failed verification against LocalMan CA for $domain" >&2
         exit 1
     fi

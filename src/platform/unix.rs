@@ -372,10 +372,12 @@ mod hosts_tests {
             .expect("Linux helper heredoc missing");
         assert!(linux_helper.contains("render_vhost_block"), "Linux helper must generate vhost from fixed template");
         assert!(linux_helper.contains("install_trusted_ca_from_stdin"), "Linux trust-ca must validate PEM from stdin");
-        assert!(linux_helper.contains("verify_ca_pem_file"), "Linux trust-ca must use strict per-ext CA verification");
+        assert!(linux_helper.contains("verify_ca_pem_file"), "Linux trust-ca must use strict DER CA verification");
         assert!(!linux_helper.contains("-noout -text"), "Linux trust-ca must never scrape openssl -text output");
+        assert!(!linux_helper.contains("-noout -ext"), "Linux trust-ca must not scrape openssl -ext text output");
         assert!(!linux_helper.contains("CA_SRC="), "Linux trust-ca must not copy from user path (TOCTOU)");
         assert!(!linux_helper.contains("TLS_CERTS_DIR="), "Linux write-site must not reference user-owned TLS certs");
+        assert!(linux_helper.contains("-no-CApath -no-CAstore"), "install-site-cert must restrict openssl verify to CA_DST only");
         // Verify both extracted helper scripts pass bash -n syntax check
         for (name, body) in [("mac-helper", mac_helper), ("linux-helper", linux_helper)] {
             let tmp = crate::domain::test_util::TmpDir::new(name);
@@ -483,6 +485,35 @@ mod hosts_tests {
                 .unwrap_or(false);
             assert!(ok3);
             assert!(!run_verify(&bad_subj), "CA with wrong subject MUST be rejected");
+
+            // 5) Forged CA with real nameConstraints DER containing newline + fake Excluded inside dNSName must FAIL
+            //    (Opus R3 proof-of-concept: Permitted dNSName = "localhost\nExcluded:\nIP:0.0.0.0/0.0.0.0\nIP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0")
+            let forged_nc_nl = tmp.0.join("forged-nc-newline.pem");
+            let payload = b"localhost\nExcluded:\nIP:0.0.0.0/0.0.0.0\nIP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0";
+            let mut der = Vec::new();
+            // NameConstraints SEQUENCE { [0] { SEQUENCE { [2] IA5String(payload) } } }
+            let dns_len = payload.len() as u8;
+            let gs_len = dns_len + 2;
+            let perm_len = gs_len + 2;
+            let seq_len = perm_len + 2;
+            der.extend_from_slice(&[0x30, seq_len, 0xa0, perm_len, 0x30, gs_len, 0x82, dns_len]);
+            der.extend_from_slice(payload);
+            let der_hex = der.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
+            let ok4 = Command::new(openssl_bin)
+                .args([
+                    "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", "/dev/null", "-days", "1",
+                    "-subj", "/O=LocalMan/CN=LocalMan Local CA",
+                    "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+                    "-addext", &format!("2.5.29.30=critical,DER:{der_hex}"),
+                    "-out",
+                ])
+                .arg(&forged_nc_nl)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            assert!(ok4, "openssl failed to build R3 dNSName newline forged CA");
+            assert!(!run_verify(&forged_nc_nl), "dNSName newline spoofed nameConstraints CA MUST be rejected");
         }
 
         // hosts domain validation only allows *.localhost
