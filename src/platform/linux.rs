@@ -234,8 +234,12 @@ pub fn ca_trusted(ca: &Path) -> bool {
 /// 시스템 신뢰 저장소(curl·wget·python 등)와 브라우저 NSS DB(크롬·파이어폭스)에 등록한다.
 /// 리눅스 크롬·파이어폭스는 시스템 저장소를 보지 않아 따로 등록해야 한다.
 pub fn trust_ca(ca: &Path) -> Result<String, String> {
+    if fs::symlink_metadata(ca).map_err(|e| e.to_string())?.file_type().is_symlink() {
+        return Err("refusing symlink CA file".into());
+    }
+    let pem = fs::read(ca).map_err(|e| e.to_string())?;
     let ca_str = ca.to_string_lossy().to_string();
-    let cp = super::run_privileged_helper(&["trust-ca"], None)?;
+    let cp = super::run_privileged_helper(&["trust-ca"], Some(&pem))?;
     if !cp.status.success() {
         return Err(format!(
             "{}\n{}",
@@ -271,15 +275,29 @@ pub fn trust_ca(ca: &Path) -> Result<String, String> {
     Ok(format!("✓ {}", trf("시스템과 브라우저 저장소 {0}곳에 인증기관 등록", &[&browsers])))
 }
 
-/// vhost 설정을 sites-available에 쓰고 활성화한 뒤 Apache를 reload한다.
-pub fn write_site(id: &str, conf: &str) -> Result<(), String> {
-    if !super::is_valid_site_id(id) {
-        return Err(format!("invalid site id: {id}"));
+/// vhost 설정은 원문을 넘기지 않고 검증된 인자만 고정 루트 헬퍼에 전달해
+/// 헬퍼 내부 템플릿으로 안전하게 생성하고 활성화한다.
+pub fn write_site(p: &crate::domain::project::VhostProject, _conf: &str, https_port: u16) -> Result<(), String> {
+    use crate::domain::project::ProjectType;
+    crate::domain::project::validate_project(p)?;
+    if !super::is_valid_site_id(&p.id) {
+        return Err(format!("invalid site id: {}", p.id));
     }
-    let conf_path = format!("/etc/apache2/sites-available/{id}.conf");
+    let ptype = match p.project_type {
+        ProjectType::Php => "php",
+        ProjectType::Python => "python",
+        ProjectType::NextJs => "nextjs",
+    };
+    let port_s = p.port.to_string();
+    let https_s = https_port.to_string();
+    let work_dir = if p.project_type == ProjectType::Php { p.work_dir() } else { "-".to_string() };
+    let conf_path = format!("/etc/apache2/sites-available/{}.conf", p.id);
     eprintln!("[localman] vhost 파일 작성: {conf_path}");
 
-    let out = super::run_privileged_helper(&["write-site", id], Some(conf.as_bytes()))?;
+    let out = super::run_privileged_helper(
+        &["write-site", &p.id, ptype, &p.domain, &port_s, &work_dir, &https_s],
+        None,
+    )?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let configtest = Command::new("apache2ctl")

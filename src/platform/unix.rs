@@ -110,15 +110,29 @@ pub fn is_allowed_http_url(url: &str) -> bool {
     !rest.is_empty() && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// hosts 항목에 쓸 수 있는 안전한 도메인인지 검증한다.
-fn valid_hosts_domain(domain: &str) -> Result<(), String> {
-    if domain.is_empty()
-        || domain.len() > 253
-        || domain.chars().any(|c| c.is_control() || c.is_whitespace() || c == '#')
-    {
+/// hosts 항목에 쓸 수 있는 안전한 `*.localhost` 도메인인지 검증하고 정규화한다.
+pub fn valid_hosts_domain(domain: &str) -> Result<String, String> {
+    if domain.chars().any(|c| c.is_control() || c.is_whitespace() || c == '#') {
         return Err(format!("invalid hosts domain: {domain}"));
     }
-    Ok(())
+    let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let Some(head) = d.strip_suffix(".localhost") else {
+        return Err(format!("hosts domain must end with .localhost: {domain}"));
+    };
+    if head.is_empty() || d.len() > 253 {
+        return Err(format!("invalid hosts domain length: {domain}"));
+    }
+    for label in head.split('.') {
+        let ok = !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !ok {
+            return Err(format!("invalid hosts domain label '{label}' in {domain}"));
+        }
+    }
+    Ok(d)
 }
 
 /// 고정 루트 헬퍼를 stdin 입력과 함께 실행한다.
@@ -140,11 +154,14 @@ pub(crate) fn run_privileged_helper(args: &[&str], stdin_data: Option<&[u8]>) ->
 }
 
 pub fn update_hosts(domain: &str, add: bool) -> Result<(), String> {
-    valid_hosts_domain(domain)?;
+    let normalized = valid_hosts_domain(domain)?;
     let hosts = fs::read_to_string("/etc/hosts").map_err(|e| e.to_string())?;
-    let Some(new_hosts) = hosts_with(&hosts, domain, add) else { return Ok(()) };
+    if hosts_with(&hosts, &normalized, add).is_none() {
+        return Ok(());
+    }
 
-    let out = run_privileged_helper(&["update-hosts"], Some(new_hosts.as_bytes()))?;
+    let op = if add { "add" } else { "remove" };
+    let out = run_privileged_helper(&["hosts", op, &normalized], None)?;
     if out.status.success() {
         Ok(())
     } else {
@@ -164,11 +181,12 @@ pub fn read_log_direct(path: &str, max_lines: usize) -> Result<String, String> {
 
 /// 로그 파일의 마지막 `max_lines`줄을 읽어 반환한다.
 ///
-/// 일반 파일은 직접 읽고, 권한 오류가 나면 오직 검증된 Apache 에러 로그 경로에 대해서만
+/// macOS에서는 httpd가 사용자 권한으로 동작하므로 sudo 폴백을 전혀 사용하지 않는다.
+/// Linux에서는 권한 오류가 난 경우 오직 root 소유 `/var/log/apache2/{id}.error.log`에 대해서만
 /// 고정 루트 헬퍼(`read-log <id> <lines>`)로 폴백한다.
 pub fn read_log(path: &str, max_lines: usize) -> Result<String, String> {
     if !Path::new(path).exists() {
-        // vhost ErrorLog 안내는 Apache 에러 로그에만 (서버 출력·예약 작업 로그는 실행해야 생긴다)
+        // vhost ErrorLog 안내는 Apache 에러 로그에만 (서버 출력/예약 작업 로그는 실행해야 생긴다)
         let hint = if path.ends_with(".error.log") {
             format!("\n\n{}", tr("(프로젝트를 한 번 '수정 → 저장'하면 vhost에 전용 ErrorLog가 추가됩니다.)"))
         } else {
@@ -177,31 +195,36 @@ pub fn read_log(path: &str, max_lines: usize) -> Result<String, String> {
         return Err(format!("{}\n{path}{hint}", tr("로그 파일이 아직 없습니다:")));
     }
 
-    // 1) 직접 읽기 시도
     match std::fs::read(path) {
-        // 색을 쓰는 프로그램(spoofdpi 등)의 로그는 ESC 코드가 섞여 읽기 어렵다
         Ok(bytes) => Ok(crate::domain::eondctl::strip_ansi(&tail_lines(&String::from_utf8_lossy(&bytes), max_lines))),
         Err(direct_err) => {
-            // 2) 권한 문제: 검증된 Apache 에러 로그에 대해서만 고정 루트 헬퍼 호출
-            let Some(site_id) = super::apache_error_log_id(path) else {
-                return Err(format!("cannot read log file without elevated privileges: {direct_err}"));
-            };
-            let clamped = max_lines.clamp(1, 10000).to_string();
-            let out = run_privileged_helper(&["read-log", &site_id, &clamped], None)?;
-            if out.status.success() {
-                Ok(crate::domain::eondctl::strip_ansi(&String::from_utf8_lossy(&out.stdout)))
-            } else {
-                Err(format!(
-                    "{}\n{}",
-                    tr("로그를 읽을 수 없습니다 (권한). sudoers 설정이 필요할 수 있습니다."),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ))
+            #[cfg(target_os = "macos")]
+            {
+                Err(format!("cannot read log file directly: {direct_err}"))
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let Some(site_id) = super::apache_error_log_id(path) else {
+                    return Err(format!("cannot read log file without elevated privileges: {direct_err}"));
+                };
+                let clamped = max_lines.clamp(1, 10000).to_string();
+                let out = run_privileged_helper(&["read-log", &site_id, &clamped], None)?;
+                if out.status.success() {
+                    Ok(crate::domain::eondctl::strip_ansi(&String::from_utf8_lossy(&out.stdout)))
+                } else {
+                    Err(format!(
+                        "{}\n{}",
+                        tr("로그를 읽을 수 없습니다 (권한). sudoers 설정이 필요할 수 있습니다."),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ))
+                }
             }
         }
     }
 }
 
-/// 로그 파일을 비운다(truncate). 검증된 Apache 에러 로그만 허용하며 고정 루트 헬퍼를 사용한다.
+/// 로그 파일을 비운다(truncate). 검증된 Apache 에러 로그만 허용한다.
+/// macOS는 사용자 권한 O_NOFOLLOW로 직접 비우고, Linux는 고정 루트 헬퍼를 사용한다.
 pub fn clear_log(path: &str) -> Result<(), String> {
     if !Path::new(path).exists() {
         return Err(tr("비울 로그 파일이 없습니다.").to_string());
@@ -209,15 +232,31 @@ pub fn clear_log(path: &str) -> Result<(), String> {
     let Some(site_id) = super::apache_error_log_id(path) else {
         return Err("refusing to clear non-Apache log path".to_string());
     };
-    let out = run_privileged_helper(&["clear-log", &site_id], None)?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(format!(
-            "{}\n{err}",
-            tr("로그를 비우지 못했습니다. install-sudoers.sh를 다시 실행해 truncate 규칙을 추가하세요.")
-        ))
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x0100;
+        let _ = site_id;
+        fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(path)
+            .map(|_| ())
+            .map_err(|e| format!("failed to truncate log file: {e}"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = run_privileged_helper(&["clear-log", &site_id], None)?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(format!(
+                "{}\n{err}",
+                tr("로그를 비우지 못했습니다. install-sudoers.sh를 다시 실행해 truncate 규칙을 추가하세요.")
+            ))
+        }
     }
 }
 
@@ -294,7 +333,7 @@ mod hosts_tests {
     }
 
     #[test]
-    fn sudoers_scripts_contain_zero_wildcards_and_no_fixed_tmp_paths() {
+    fn sudoers_scripts_contain_zero_wildcards_no_raw_stdin_vhost_and_no_macos_root_httpd() {
         for rel in ["scripts/macos/install-sudoers.sh", "scripts/linux/install-sudoers.sh"] {
             let content = fs::read_to_string(rel).unwrap_or_else(|e| panic!("read {rel}: {e}"));
             for line in content.lines() {
@@ -308,6 +347,46 @@ mod hosts_tests {
             assert!(!content.contains("RULES=/tmp/localman-sudoers"), "{rel} uses fixed /tmp path");
             assert!(!content.contains("/tmp/localman_hosts"), "{rel} references /tmp/localman_hosts");
             assert!(!content.contains("/tmp/localman_vhost_"), "{rel} references /tmp/localman_vhost_");
+            assert!(!content.contains("update-hosts)"), "{rel} still accepts arbitrary stdin hosts");
+            assert!(!content.contains("dd bs=1024"), "{rel} still pipes raw stdin via dd");
+        }
+
+        let mac = fs::read_to_string("scripts/macos/install-sudoers.sh").unwrap();
+        let mac_helper = mac
+            .split("<< 'HELPER_EOF'\n")
+            .nth(1)
+            .and_then(|s| s.split("\nHELPER_EOF").next())
+            .expect("macOS helper heredoc missing");
+        assert!(!mac_helper.contains("httpd-start"), "macOS helper must not run user-owned apachectl as root");
+        assert!(!mac_helper.contains("apachectl"), "macOS helper must not execute Homebrew apachectl as root");
+        assert!(!mac_helper.contains("homebrew"), "macOS helper must not reference user-owned Homebrew paths");
+        assert!(!mac_helper.contains("read-log)"), "macOS helper must not have root read-log TOCTOU");
+        assert!(!mac_helper.contains("clear-log)"), "macOS helper must not have root clear-log TOCTOU");
+        assert!(!mac_helper.contains("head -c"), "macOS helper must not read stdin");
+
+        let linux = fs::read_to_string("scripts/linux/install-sudoers.sh").unwrap();
+        let linux_helper = linux
+            .split("<< 'HELPER_EOF'\n")
+            .nth(1)
+            .and_then(|s| s.split("\nHELPER_EOF").next())
+            .expect("Linux helper heredoc missing");
+        assert!(linux_helper.contains("render_vhost_block"), "Linux helper must generate vhost from fixed template");
+        assert!(linux_helper.contains("install_trusted_ca_from_stdin"), "Linux trust-ca must validate PEM from stdin");
+        assert!(!linux_helper.contains("CA_SRC="), "Linux trust-ca must not copy from user path (TOCTOU)");
+        // Verify both extracted helper scripts pass bash -n syntax check
+        for (name, body) in [("mac-helper", mac_helper), ("linux-helper", linux_helper)] {
+            let tmp = crate::domain::test_util::TmpDir::new(name);
+            let path = tmp.0.join("helper.sh");
+            fs::write(&path, body).unwrap();
+            let status = Command::new("bash").args(["-n", "--"]).arg(&path).status().unwrap();
+            assert!(status.success(), "{name} failed bash -n");
+        }
+
+        // hosts domain validation only allows *.localhost
+        assert!(valid_hosts_domain("demo.localhost").is_ok());
+        assert!(valid_hosts_domain("v1.yncare.localhost").is_ok());
+        for bad in ["google.com", "localhost", ".localhost", "a b.localhost", "x.localhost\n1.2.3.4 evil.com"] {
+            assert!(valid_hosts_domain(bad).is_err(), "hosts domain should be rejected: {bad:?}");
         }
     }
 

@@ -2,7 +2,8 @@
 # localman sudoers 규칙 설치 (Linux, 한 번만 실행): sudo ./scripts/linux/install-sudoers.sh
 #
 # 루트 전용 고정 래퍼(/usr/local/libexec/localman-helper) 1개만 sudoers에 등록하고,
-# 모든 인자 검증, 패키지 화이트리스트, 경로 제한을 헬퍼 내부에서 강제한다.
+# 모든 vhost 설정은 헬퍼 내부 고정 템플릿으로 생성하며(stdin 설정 원문 수신 금지),
+# hosts는 검증된 *.localhost 항목만 수정하고, CA는 stdin PEM 인증서 검증 후 설치한다.
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -27,6 +28,8 @@ APTGET=$(command -v apt-get)
 TRUNCATE=$(command -v truncate)
 TAIL=$(command -v tail)
 UPDATE_CA=$(command -v update-ca-certificates)
+OPENSSL=$(command -v openssl)
+APACHE2CTL=$(command -v apache2ctl || echo /usr/sbin/apache2ctl)
 A2ENMOD=/usr/sbin/a2enmod
 
 HELPER_DIR=/usr/local/libexec
@@ -47,18 +50,32 @@ APTGET="__APTGET__"
 TRUNCATE="__TRUNCATE__"
 TAIL="__TAIL__"
 UPDATE_CA="__UPDATE_CA__"
+OPENSSL="__OPENSSL__"
+APACHE2CTL="__APACHE2CTL__"
 A2ENMOD="__A2ENMOD__"
 USER_HOME="__USER_HOME__"
 SITES_AVAIL="/etc/apache2/sites-available"
 SITES_ENAB="/etc/apache2/sites-enabled"
 LOG_DIR="/var/log/apache2"
-CA_SRC="$USER_HOME/.local/share/localman/tls/ca.pem"
+TLS_CERTS_DIR="$USER_HOME/.local/share/localman/tls/certs"
 CA_DST="/usr/local/share/ca-certificates/localman-ca.crt"
 
 validate_id() {
     local id="$1"
     if [[ ! "$id" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]; then
         echo "invalid project id" >&2
+        exit 1
+    fi
+}
+
+validate_localhost_domain() {
+    local d="$1"
+    if [ "${#d}" -gt 253 ]; then
+        echo "domain too long" >&2
+        exit 1
+    fi
+    if [[ ! "$d" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.localhost$ ]]; then
+        echo "only valid *.localhost domains are allowed" >&2
         exit 1
     fi
 }
@@ -71,16 +88,103 @@ validate_lines() {
     fi
 }
 
+validate_work_dir() {
+    local dir="$1"
+    if [[ ! "$dir" =~ ^/[A-Za-z0-9._/+-]+$ ]]; then
+        echo "invalid work_dir characters" >&2
+        exit 1
+    fi
+    if [[ "$dir" == *".."* ]] || [ "$dir" = "/" ] || [ "$dir" = "$USER_HOME" ]; then
+        echo "forbidden work_dir" >&2
+        exit 1
+    fi
+    local real_home real_dir
+    real_home=$(/usr/bin/realpath "$USER_HOME")
+    real_dir=$(/usr/bin/realpath -m "$dir")
+    # Re-validate resolved canonical path against Apache-safe character set and hidden dirs
+    if [[ ! "$real_dir" =~ ^/[A-Za-z0-9._/+-]+$ ]] || [[ "$real_dir" == *"/."* ]] || [ "$real_dir" = "/" ] || [ "$real_dir" = "$real_home" ]; then
+        echo "resolved work_dir contains forbidden characters or hidden segments" >&2
+        exit 1
+    fi
+    case "$real_dir" in
+        "$real_home"/*|/srv/*|/var/www/*)
+            ;;
+        *)
+            echo "work_dir outside allowed root" >&2
+            exit 1
+            ;;
+    esac
+    printf '%s' "$real_dir"
+}
+
+render_vhost_block() {
+    local port_listen="$1"
+    local id="$2"
+    local ptype="$3"
+    local domain="$4"
+    local app_port="$5"
+    local work_dir="$6"
+    local with_ssl="$7"
+
+    printf '<VirtualHost *:%s>\n' "$port_listen"
+    if [ "$with_ssl" = "1" ]; then
+        local cert_file="$TLS_CERTS_DIR/${domain}.pem"
+        local key_file="$TLS_CERTS_DIR/${domain}.key"
+        if [ -L "$cert_file" ] || [ ! -f "$cert_file" ] || [ -L "$key_file" ] || [ ! -f "$key_file" ]; then
+            echo "missing or symlink TLS certificate files" >&2
+            exit 1
+        fi
+        printf '    SSLEngine on\n'
+        printf '    SSLCertificateFile "%s"\n' "$cert_file"
+        printf '    SSLCertificateKeyFile "%s"\n' "$key_file"
+        printf '    RequestHeader set X-Forwarded-Proto https\n'
+    fi
+    printf '    ServerName %s\n' "$domain"
+    case "$ptype" in
+        php)
+            printf '    DocumentRoot "%s"\n' "$work_dir"
+            printf '    <Directory "%s">\n' "$work_dir"
+            printf '        AllowOverride All\n'
+            printf '        Require all granted\n'
+            printf '    </Directory>\n'
+            ;;
+        nextjs)
+            printf '    ProxyPreserveHost On\n'
+            printf '    ProxyRequests Off\n'
+            printf '    RewriteEngine On\n'
+            printf '    RewriteCond %%{HTTP:Upgrade} =websocket [NC]\n'
+            printf '    RewriteRule ^/?(.*) ws://127.0.0.1:%s/$1 [P,L]\n' "$app_port"
+            printf '    ProxyPass / http://127.0.0.1:%s/\n' "$app_port"
+            printf '    ProxyPassReverse / http://127.0.0.1:%s/\n' "$app_port"
+            ;;
+        python)
+            printf '    ProxyPreserveHost On\n'
+            printf '    ProxyPass / http://127.0.0.1:%s/\n' "$app_port"
+            printf '    ProxyPassReverse / http://127.0.0.1:%s/\n' "$app_port"
+            ;;
+        *)
+            echo "invalid project type" >&2
+            exit 1
+            ;;
+    esac
+    printf '    ErrorLog ${APACHE_LOG_DIR}/%s.error.log\n' "$id"
+    printf '    CustomLog ${APACHE_LOG_DIR}/%s.access.log combined\n' "$id"
+    printf '    <Location />\n'
+    printf '        Require local\n'
+    printf '    </Location>\n'
+    printf '</VirtualHost>\n'
+}
+
 resolve_error_log() {
     local id="$1"
     validate_id "$id"
-    local log_path="$LOG_DIR/${id}.error.log"
-    if [ -L "$log_path" ]; then
-        echo "refusing symlink log path" >&2
+    if [ -L "$LOG_DIR" ] || [ ! -d "$LOG_DIR" ] || [ "$(/usr/bin/stat -c %u "$LOG_DIR")" -ne 0 ]; then
+        echo "apache log directory is not root-owned" >&2
         exit 1
     fi
-    if [ ! -f "$log_path" ]; then
-        echo "log file not found" >&2
+    local log_path="$LOG_DIR/${id}.error.log"
+    if [ -L "$log_path" ] || [ ! -f "$log_path" ]; then
+        echo "invalid or missing log file" >&2
         exit 1
     fi
     local real_dir real_parent
@@ -91,6 +195,127 @@ resolve_error_log() {
         exit 1
     fi
     printf '%s' "$log_path"
+}
+
+update_hosts_entry() {
+    local op="$1"
+    local domain="$2"
+    validate_localhost_domain "$domain"
+
+    if [ -L /etc/hosts ] || [ ! -f /etc/hosts ]; then
+        echo "refusing symlink or missing /etc/hosts" >&2
+        exit 1
+    fi
+
+    umask 022
+    local tmp
+    tmp=$(mktemp /etc/hosts.localman.XXXXXX)
+    trap 'rm -f "$tmp"' EXIT
+
+    if [ "$op" = "add" ]; then
+        if awk -v dom="$domain" '
+            {
+                line = $0
+                sub(/#.*/, "", line)
+                n = split(line, f, /[ \t]+/)
+                for (i = 2; i <= n; i++) {
+                    if (tolower(f[i]) == dom) { found = 1; exit 0 }
+                }
+            }
+            END { exit(found ? 0 : 1) }
+        ' /etc/hosts; then
+            rm -f "$tmp"
+            trap - EXIT
+            return 0
+        fi
+        cat /etc/hosts > "$tmp"
+        if [ -s "$tmp" ] && [ -n "$(tail -c 1 "$tmp")" ]; then
+            printf '\n' >> "$tmp"
+        fi
+        printf '127.0.0.1\t%s\n' "$domain" >> "$tmp"
+    elif [ "$op" = "remove" ]; then
+        awk -v dom="$domain" '
+            {
+                line = $0
+                sub(/#.*/, "", line)
+                n = split(line, f, /[ \t]+/)
+                drop = 0
+                for (i = 2; i <= n; i++) {
+                    if (tolower(f[i]) == dom) { drop = 1; break }
+                }
+                if (!drop) print $0
+            }
+        ' /etc/hosts > "$tmp"
+    else
+        echo "invalid hosts op" >&2
+        exit 1
+    fi
+
+    chmod 0644 "$tmp"
+    chown root:root "$tmp"
+    mv -f "$tmp" /etc/hosts
+    trap - EXIT
+}
+
+install_trusted_ca_from_stdin() {
+    umask 077
+    local tmp
+    tmp=$(mktemp /tmp/localman-ca-verify.XXXXXX)
+    trap 'rm -f "$tmp"' EXIT
+
+    # Read up to 64KiB + 1 byte to reject oversized input
+    head -c 65537 > "$tmp"
+    local sz
+    sz=$(stat -c %s "$tmp")
+    if [ "$sz" -eq 0 ] || [ "$sz" -gt 65536 ]; then
+        echo "invalid CA certificate size" >&2
+        exit 1
+    fi
+
+    local begins ends first_line last_line
+    begins=$(grep -c '^-----BEGIN CERTIFICATE-----$' "$tmp" || true)
+    ends=$(grep -c '^-----END CERTIFICATE-----$' "$tmp" || true)
+    first_line=$(head -n 1 "$tmp" | tr -d '\r')
+    last_line=$(tail -n 1 "$tmp" | tr -d '\r')
+    if [ "$begins" -ne 1 ] || [ "$ends" -ne 1 ] \
+        || [ "$first_line" != "-----BEGIN CERTIFICATE-----" ] \
+        || [ "$last_line" != "-----END CERTIFICATE-----" ]; then
+        echo "expected strictly one PEM certificate" >&2
+        exit 1
+    fi
+
+    local cert_text
+    if ! cert_text=$("$OPENSSL" x509 -in "$tmp" -noout -text 2>/dev/null); then
+        echo "invalid X.509 PEM certificate" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$cert_text" | grep -Fq 'CA:TRUE'; then
+        echo "certificate is not a CA (missing CA:TRUE)" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$cert_text" | grep -Eq 'Subject:.*O[[:space:]]*=[[:space:]]*LocalMan' \
+        || ! printf '%s\n' "$cert_text" | grep -Eq 'Subject:.*CN[[:space:]]*=[[:space:]]*LocalMan Local CA'; then
+        echo "certificate subject must be LocalMan Local CA" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$cert_text" | awk '
+        /X509v3 Name Constraints:/ { in_nc = 1; next }
+        in_nc && /^[[:space:]]*X509v3 / { in_nc = 0 }
+        in_nc && /Permitted:/ { in_perm = 1; next }
+        in_nc && /Excluded:/ { in_perm = 0; next }
+        in_nc && in_perm && /DNS:/ {
+            if ($0 ~ /DNS:localhost$/) { has_localhost = 1 } else { bad_dns = 1 }
+        }
+        END { exit((has_localhost && !bad_dns) ? 0 : 1) }
+    '; then
+        echo "certificate must have Name Constraints Permitted strictly DNS:localhost" >&2
+        exit 1
+    fi
+
+    install -o root -g root -m 0644 "$tmp" "$CA_DST"
+    rm -f "$tmp"
+    trap - EXIT
+    exec "$UPDATE_CA"
 }
 
 case "${1:-}" in
@@ -156,23 +381,79 @@ case "${1:-}" in
         exec "$A2ENMOD" "${mods[@]}"
         ;;
     write-site)
-        [ "$#" -eq 2 ] || exit 1
-        validate_id "$2"
-        conf_path="$SITES_AVAIL/${2}.conf"
-        enable_path="$SITES_ENAB/${2}.conf"
+        [ "$#" -eq 7 ] || exit 1
+        id="$2"
+        ptype="$3"
+        domain="$4"
+        app_port="$5"
+        work_dir_arg="$6"
+        https_port="$7"
+
+        validate_id "$id"
+        validate_localhost_domain "$domain"
+        case "$ptype" in
+            php)
+                [ "$app_port" = "80" ] || { echo "php port must be 80" >&2; exit 1; }
+                work_dir=$(validate_work_dir "$work_dir_arg")
+                ;;
+            python|nextjs)
+                if [[ ! "$app_port" =~ ^[0-9]{4,5}$ ]] || [ "$app_port" -lt 1024 ] || [ "$app_port" -gt 65535 ]; then
+                    echo "invalid proxy port" >&2
+                    exit 1
+                fi
+                work_dir=""
+                ;;
+            *)
+                echo "invalid project type" >&2
+                exit 1
+                ;;
+        esac
+        if [[ ! "$https_port" =~ ^[0-9]{1,5}$ ]]; then
+            echo "invalid https_port" >&2
+            exit 1
+        fi
+        if [ "$https_port" -ne 0 ] && [ "$https_port" -ne 443 ] && { [ "$https_port" -lt 1024 ] || [ "$https_port" -gt 65535 ]; }; then
+            echo "invalid https_port range" >&2
+            exit 1
+        fi
+
+        conf_path="$SITES_AVAIL/${id}.conf"
+        enable_path="$SITES_ENAB/${id}.conf"
         if [ -L "$conf_path" ]; then
             echo "refusing symlink conf path" >&2
             exit 1
         fi
+
         umask 022
         tmp=$(mktemp "$SITES_AVAIL/.localman-site.XXXXXX")
-        trap 'rm -f "$tmp"' EXIT
-        dd bs=1024 count=256 2>/dev/null > "$tmp"
+        backup=""
+        trap 'rm -f "$tmp" "$backup"' EXIT
+        render_vhost_block 80 "$id" "$ptype" "$domain" "$app_port" "$work_dir" 0 > "$tmp"
+        if [ "$https_port" -ne 0 ]; then
+            printf '\n' >> "$tmp"
+            render_vhost_block "$https_port" "$id" "$ptype" "$domain" "$app_port" "$work_dir" 1 >> "$tmp"
+        fi
         chmod 0644 "$tmp"
         chown root:root "$tmp"
+
+        if [ -f "$conf_path" ]; then
+            backup=$(mktemp "$SITES_AVAIL/.localman-bak.XXXXXX")
+            cp -p "$conf_path" "$backup"
+        fi
         mv -f "$tmp" "$conf_path"
-        trap - EXIT
         ln -sfn "$conf_path" "$enable_path"
+
+        if ! "$APACHE2CTL" configtest >/dev/null 2>&1; then
+            if [ -n "$backup" ] && [ -f "$backup" ]; then
+                mv -f "$backup" "$conf_path"
+            else
+                rm -f -- "$conf_path" "$enable_path"
+            fi
+            echo "apache2ctl configtest failed" >&2
+            exit 1
+        fi
+        [ -n "$backup" ] && rm -f "$backup"
+        trap - EXIT
         exec "$SYSTEMCTL" reload apache2
         ;;
     remove-site)
@@ -181,29 +462,13 @@ case "${1:-}" in
         rm -f -- "$SITES_AVAIL/${2}.conf" "$SITES_ENAB/${2}.conf"
         exec "$SYSTEMCTL" reload apache2
         ;;
-    update-hosts)
-        [ "$#" -eq 1 ] || exit 1
-        if [ -L /etc/hosts ]; then
-            echo "refusing symlink /etc/hosts" >&2
-            exit 1
-        fi
-        umask 022
-        tmp=$(mktemp /etc/hosts.localman.XXXXXX)
-        trap 'rm -f "$tmp"' EXIT
-        dd bs=1024 count=1024 2>/dev/null > "$tmp"
-        chmod 0644 "$tmp"
-        chown root:root "$tmp"
-        mv -f "$tmp" /etc/hosts
-        trap - EXIT
+    hosts)
+        [ "$#" -eq 3 ] || exit 1
+        update_hosts_entry "$2" "$3"
         ;;
     trust-ca)
         [ "$#" -eq 1 ] || exit 1
-        if [ -L "$CA_SRC" ] || [ ! -f "$CA_SRC" ]; then
-            echo "invalid CA file" >&2
-            exit 1
-        fi
-        install -o root -g root -m 0644 "$CA_SRC" "$CA_DST"
-        exec "$UPDATE_CA"
+        install_trusted_ca_from_stdin
         ;;
     read-log)
         [ "$#" -eq 3 ] || exit 1
@@ -229,6 +494,8 @@ sed -i \
     -e "s|__TRUNCATE__|$TRUNCATE|g" \
     -e "s|__TAIL__|$TAIL|g" \
     -e "s|__UPDATE_CA__|$UPDATE_CA|g" \
+    -e "s|__OPENSSL__|$OPENSSL|g" \
+    -e "s|__APACHE2CTL__|$APACHE2CTL|g" \
     -e "s|__A2ENMOD__|$A2ENMOD|g" \
     -e "s|__USER_HOME__|$USER_HOME|g" \
     "$HELPER_TMP"

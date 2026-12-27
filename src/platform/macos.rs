@@ -66,6 +66,10 @@ fn formula_for(service: &str) -> Option<String> {
 
 pub(crate) const PRIVILEGED_HELPER: &str = "/Library/PrivilegedHelperTools/com.eond.localman-helper";
 
+fn apachectl() -> String {
+    format!("{}/bin/apachectl", brew_prefix())
+}
+
 // ── 서비스 ─────────────────────────────────────────────────────────────
 
 fn httpd_running() -> bool {
@@ -214,9 +218,8 @@ pub fn toggle_service(name: &str, start: bool) -> Result<(), String> {
             ensure_httpd_base()?;
             crate::domain::apache::sync_vhosts();
         }
-        let helper_action = if start { "httpd-start" } else { "httpd-stop" };
-        // 80포트를 열려면 root여야 한다. scripts/macos/install-sudoers.sh 가 고정 헬퍼만 허용한다.
-        Command::new("sudo").args(["-n", PRIVILEGED_HELPER, helper_action]).output()
+        // macOS 10.14+에서는 사용자 권한으로도 80/443 포트를 열 수 있어 root 없이 실행한다.
+        Command::new(apachectl()).arg(action).output()
     } else {
         brew().args(["services", action, &formula]).output()
     }
@@ -378,7 +381,7 @@ fn reload_httpd() {
     if !httpd_running() {
         return;
     }
-    let r = Command::new("sudo").args(["-n", PRIVILEGED_HELPER, "httpd-graceful"]).output();
+    let r = Command::new(apachectl()).arg("graceful").output();
     if let Ok(o) = r {
         if !o.status.success() {
             eprintln!("[localman] httpd reload 실패: {}", String::from_utf8_lossy(&o.stderr));
@@ -396,7 +399,8 @@ pub fn ensure_ssl_module() -> Result<(), String> {
     ensure_httpd_base()
 }
 
-pub fn write_site(id: &str, conf: &str) -> Result<(), String> {
+pub fn write_site(p: &crate::domain::project::VhostProject, conf: &str, _https_port: u16) -> Result<(), String> {
+    let id = p.id.as_str();
     if !super::is_valid_site_id(id) {
         return Err(format!("invalid site id: {id}"));
     }

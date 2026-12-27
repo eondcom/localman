@@ -250,6 +250,18 @@ pub fn valid_vhost_path(path: &str, allow_empty: bool) -> Result<(), String> {
     if allow_empty && p.is_absolute() {
         return Err("app_dir must be a relative path".into());
     }
+    if !allow_empty {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err("project path must not be filesystem root '/'".into());
+        }
+        if let Some(home) = dirs::home_dir() {
+            let home_trimmed = home.to_string_lossy().trim_end_matches('/').to_string();
+            if !home_trimmed.is_empty() && trimmed == home_trimmed {
+                return Err("project path must not be the home directory itself".into());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -376,10 +388,15 @@ mod tests {
             "/srv/app$evil",
             "/srv/app`id`",
             "/srv/../etc",
+            "/",
             "",
         ] {
             p.path = bad_path.into();
             assert!(validate_project(&p).is_err(), "path should be rejected: {bad_path:?}");
+        }
+        if let Some(home) = dirs::home_dir() {
+            p.path = home.to_string_lossy().to_string();
+            assert!(validate_project(&p).is_err(), "home dir itself should be rejected");
         }
         p.path = "/srv/app".into();
 

@@ -126,14 +126,16 @@ pub(crate) fn sync_vhosts() {
 
 pub(crate) fn write_vhost(p: &VhostProject) -> Result<(), String> {
     let mut conf = build_vhost_conf(p)?;
+    let mut active_https_port = 0u16;
     if load_settings().https {
         let paths = tls::ensure_cert(&p.domain)?;
         platform::ensure_ssl_module()?;
         let tls_conf = tls_vhost(&conf, &paths)?;
         conf.push('\n');
         conf.push_str(&tls_conf);
+        active_https_port = https_port();
     }
-    platform::write_site(&p.id, &conf)
+    platform::write_site(p, &conf, active_https_port)
 }
 
 /// 등록된 모든 사이트의 vhost 를 다시 쓴다 (https 켜기/끄기 후). 줄 단위 결과를 돌려준다.
