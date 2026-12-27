@@ -288,6 +288,24 @@ pub fn write_site(p: &crate::domain::project::VhostProject, _conf: &str, https_p
         ProjectType::Python => "python",
         ProjectType::NextJs => "nextjs",
     };
+    if https_port != 0 {
+        let paths = crate::domain::tls::ensure_cert(&p.domain)?;
+        if fs::symlink_metadata(&paths.cert).map_err(|e| e.to_string())?.file_type().is_symlink()
+            || fs::symlink_metadata(&paths.key).map_err(|e| e.to_string())?.file_type().is_symlink()
+        {
+            return Err("refusing symlink TLS certificate or key file".into());
+        }
+        let mut combined = fs::read(&paths.cert).map_err(|e| e.to_string())?;
+        combined.push(b'\n');
+        combined.extend(fs::read(&paths.key).map_err(|e| e.to_string())?);
+        let cert_out = super::run_privileged_helper(&["install-site-cert", &p.domain], Some(&combined))?;
+        if !cert_out.status.success() {
+            return Err(format!(
+                "root TLS certificate installation failed: {}",
+                String::from_utf8_lossy(&cert_out.stderr).trim()
+            ));
+        }
+    }
     let port_s = p.port.to_string();
     let https_s = https_port.to_string();
     let work_dir = if p.project_type == ProjectType::Php { p.work_dir() } else { "-".to_string() };

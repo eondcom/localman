@@ -501,13 +501,20 @@ fn safe_symlink_target(dest_canon: &Path, rel: &Path, link: &str) -> bool {
     if link_path.is_absolute() {
         return false;
     }
-    // 1) 문자열 기준 깊이 추적
+    // 1) 문자열 기준 깊이 추적 + Normal 뒤에 ParentDir(..) 가 오는 패턴 차단 (늦은 링크 다중 홉 우회 원천 차단)
     let mut depth: isize = rel.parent().map(|p| p.components().count() as isize).unwrap_or(0);
+    let mut seen_normal = false;
     for comp in link_path.components() {
         match comp {
             Component::CurDir => {}
-            Component::Normal(_) => depth += 1,
+            Component::Normal(_) => {
+                seen_normal = true;
+                depth += 1;
+            }
             Component::ParentDir => {
+                if seen_normal {
+                    return false;
+                }
                 depth -= 1;
                 if depth < 0 {
                     return false;
@@ -550,6 +557,22 @@ fn safe_symlink_target(dest_canon: &Path, rel: &Path, link: &str) -> bool {
         }
     }
     true
+}
+
+/// 파일 수신이 모두 끝난 뒤 생성된 심볼릭 링크 전체를 최종 canonicalize 로 재검증한다.
+/// 대상이 존재하지 않거나 dest_canon 밖을 가리키는 링크는 즉시 삭제하고 삭제된 링크 목록을 반환한다.
+fn verify_created_symlinks(dest_canon: &Path, created: &[(String, PathBuf)]) -> Vec<String> {
+    let mut removed = Vec::new();
+    for (rel_str, link_path) in created {
+        let safe = fs::canonicalize(link_path)
+            .map(|resolved| resolved.starts_with(dest_canon))
+            .unwrap_or(false);
+        if !safe {
+            let _ = fs::remove_file(link_path);
+            removed.push(rel_str.clone());
+        }
+    }
+    removed
 }
 
 /// dest_canon 하위의 상대 경로가 중간 심볼릭 링크 없이 안전하게 dest_canon 안에 머무르는지 보장한다.
@@ -833,6 +856,7 @@ fn session(mut ch: Channel, hello: Msg, opts: &ReceiveOptions, ev: &impl Fn(LanE
                 let dest_canon = fs::canonicalize(&dest).map_err(|e| e.to_string())?;
                 let mut need: Vec<u32> = Vec::new();
                 let mut notes: Vec<String> = Vec::new();
+                let mut created_symlinks: Vec<(String, PathBuf)> = Vec::new();
                 for (i, e) in entries.iter().enumerate() {
                     let Some(rel) = safe_rel(&e.path) else {
                         notes.push(trf("{0}: 허용되지 않는 경로라 건너뜀", &[&e.path]));
@@ -859,8 +883,10 @@ fn session(mut ch: Channel, hello: Msg, opts: &ReceiveOptions, ev: &impl Fn(LanE
                                         if !resolved.starts_with(&dest_canon) {
                                             let _ = fs::remove_file(&target);
                                             notes.push(trf("{0}: 허용되지 않는 경로라 건너뜀", &[&e.path]));
+                                            continue;
                                         }
                                     }
+                                    created_symlinks.push((e.path.clone(), target));
                                 }
                                 Err(err) => {
                                     notes.push(trf("{0}: 링크 만들기 실패 ({1})", &[&e.path, &err]));
@@ -925,6 +951,10 @@ fn session(mut ch: Channel, hello: Msg, opts: &ReceiveOptions, ev: &impl Fn(LanE
                         let _ = fs::set_permissions(&target, fs::Permissions::from_mode(e.mode));
                     }
                     files += 1;
+                }
+                // 모든 파일 수신 완료 후 생성된 심볼릭 링크 전체를 최종 canonicalize 재검증 (늦은 링크 다중 홉 차단)
+                for bad_link in verify_created_symlinks(&dest_canon, &created_symlinks) {
+                    lines.push(format!("- {project}: {}", trf("{0}: 허용되지 않는 경로라 건너뜀", &[&bad_link])));
                 }
                 placed.push((project, dest));
             }
@@ -1058,9 +1088,23 @@ mod tests {
 
         #[cfg(unix)]
         {
-            // 다중 홉 심볼릭 링크 우회 시나리오: 기존 s -> . 이 있더라도 t -> s/s/../.. 차단
+            // 다중 홉 심볼릭 링크 우회 시나리오 1: 기존 s -> . 이 있더라도 t -> s/s/../.. 차단
             std::os::unix::fs::symlink(".", root_canon.join("s")).unwrap();
             assert!(!safe_symlink_target(&root_canon, Path::new("t"), "s/s/../.."));
+
+            // 다중 홉 심볼릭 링크 우회 시나리오 2 (늦은 링크 도착 순서):
+            // a/b/f, c/f 먼저 존재 -> t -> a/b/s/../../../.ssh -> a/b/s -> ../../c
+            root.write("a/b/f", "ok");
+            root.write("c/f", "ok");
+            assert!(!safe_symlink_target(&root_canon, Path::new("t"), "a/b/s/../../../.ssh"));
+            // 설령 다른 경로로 늦게 링크가 생겼더라도 최종 verify_created_symlinks 패스가 탈출/깨진 링크를 즉시 제거
+            let late_t = root_canon.join("late_t");
+            let late_s = root_canon.join("a/b/s");
+            std::os::unix::fs::symlink("a/b/s/../../../..", &late_t).unwrap();
+            std::os::unix::fs::symlink("../../c", &late_s).unwrap();
+            let removed = verify_created_symlinks(&root_canon, &[("late_t".into(), late_t.clone())]);
+            assert_eq!(removed, vec!["late_t".to_string()]);
+            assert!(fs::symlink_metadata(&late_t).is_err());
 
             std::os::unix::fs::symlink(&outside.0, root_canon.join("escape")).unwrap();
             assert!(ensure_within_dest(&root_canon, Path::new("escape/authorized_keys")).is_err());

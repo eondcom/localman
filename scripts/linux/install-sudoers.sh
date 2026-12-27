@@ -57,7 +57,7 @@ USER_HOME="__USER_HOME__"
 SITES_AVAIL="/etc/apache2/sites-available"
 SITES_ENAB="/etc/apache2/sites-enabled"
 LOG_DIR="/var/log/apache2"
-TLS_CERTS_DIR="$USER_HOME/.local/share/localman/tls/certs"
+ROOT_TLS_DIR="/etc/apache2/localman-tls"
 CA_DST="/usr/local/share/ca-certificates/localman-ca.crt"
 
 validate_id() {
@@ -66,6 +66,12 @@ validate_id() {
         echo "invalid project id" >&2
         exit 1
     fi
+    case "$id" in
+        000-default|default-ssl)
+            echo "reserved apache site id" >&2
+            exit 1
+            ;;
+    esac
 }
 
 validate_localhost_domain() {
@@ -128,10 +134,18 @@ render_vhost_block() {
 
     printf '<VirtualHost *:%s>\n' "$port_listen"
     if [ "$with_ssl" = "1" ]; then
-        local cert_file="$TLS_CERTS_DIR/${domain}.pem"
-        local key_file="$TLS_CERTS_DIR/${domain}.key"
+        local cert_file="$ROOT_TLS_DIR/${domain}.pem"
+        local key_file="$ROOT_TLS_DIR/${domain}.key"
+        if [ -L "$ROOT_TLS_DIR" ] || [ ! -d "$ROOT_TLS_DIR" ] || [ "$(stat -c %u "$ROOT_TLS_DIR")" -ne 0 ]; then
+            echo "root TLS directory missing or not root-owned" >&2
+            exit 1
+        fi
         if [ -L "$cert_file" ] || [ ! -f "$cert_file" ] || [ -L "$key_file" ] || [ ! -f "$key_file" ]; then
-            echo "missing or symlink TLS certificate files" >&2
+            echo "missing or symlink root TLS certificate files" >&2
+            exit 1
+        fi
+        if [ "$(stat -c %u "$cert_file")" -ne 0 ] || [ "$(stat -c %u "$key_file")" -ne 0 ]; then
+            echo "TLS certificate files are not root-owned" >&2
             exit 1
         fi
         printf '    SSLEngine on\n'
@@ -257,19 +271,13 @@ update_hosts_entry() {
     trap - EXIT
 }
 
-install_trusted_ca_from_stdin() {
-    umask 077
-    local tmp
-    tmp=$(mktemp /tmp/localman-ca-verify.XXXXXX)
-    trap 'rm -f "$tmp"' EXIT
-
-    # Read up to 64KiB + 1 byte to reject oversized input
-    head -c 65537 > "$tmp"
+verify_ca_pem_file() {
+    local tmp="$1"
     local sz
-    sz=$(stat -c %s "$tmp")
+    sz=$(wc -c < "$tmp" | tr -d '[:space:]')
     if [ "$sz" -eq 0 ] || [ "$sz" -gt 65536 ]; then
         echo "invalid CA certificate size" >&2
-        exit 1
+        return 1
     fi
 
     local begins ends first_line last_line
@@ -281,41 +289,170 @@ install_trusted_ca_from_stdin() {
         || [ "$first_line" != "-----BEGIN CERTIFICATE-----" ] \
         || [ "$last_line" != "-----END CERTIFICATE-----" ]; then
         echo "expected strictly one PEM certificate" >&2
-        exit 1
+        return 1
     fi
 
-    local cert_text
-    if ! cert_text=$("$OPENSSL" x509 -in "$tmp" -noout -text 2>/dev/null); then
+    # 1) Exact RFC2253 Subject match (no -text scraping; handles OpenSSL/LibreSSL spacing after subject=)
+    local subj
+    if ! subj=$("$OPENSSL" x509 -in "$tmp" -noout -subject -nameopt RFC2253 2>/dev/null); then
         echo "invalid X.509 PEM certificate" >&2
-        exit 1
+        return 1
     fi
-    if ! printf '%s\n' "$cert_text" | grep -Fq 'CA:TRUE'; then
-        echo "certificate is not a CA (missing CA:TRUE)" >&2
-        exit 1
+    subj="${subj#subject=}"
+    subj="${subj# }"
+    if [ "$subj" != "CN=LocalMan Local CA,O=LocalMan" ] \
+        && [ "$subj" != "O=LocalMan,CN=LocalMan Local CA" ]; then
+        echo "certificate RFC2253 subject mismatch: $subj" >&2
+        return 1
     fi
-    if ! printf '%s\n' "$cert_text" | grep -Eq 'Subject:.*O[[:space:]]*=[[:space:]]*LocalMan' \
-        || ! printf '%s\n' "$cert_text" | grep -Eq 'Subject:.*CN[[:space:]]*=[[:space:]]*LocalMan Local CA'; then
-        echo "certificate subject must be LocalMan Local CA" >&2
-        exit 1
+
+    # 2) Strict DER extension OID allowlist via asn1parse (rejects nsComment and any other extension)
+    local asn1
+    if ! asn1=$("$OPENSSL" asn1parse -in "$tmp" 2>/dev/null); then
+        echo "failed to parse X.509 ASN.1 structure" >&2
+        return 1
     fi
-    if ! printf '%s\n' "$cert_text" | awk '
-        /X509v3 Name Constraints:/ { in_nc = 1; next }
-        in_nc && /^[[:space:]]*X509v3 / { in_nc = 0 }
-        in_nc && /Permitted:/ { in_perm = 1; next }
-        in_nc && /Excluded:/ { in_perm = 0; next }
-        in_nc && in_perm && /DNS:/ {
-            if ($0 ~ /DNS:localhost$/) { has_localhost = 1 } else { bad_dns = 1 }
+    if ! printf '%s\n' "$asn1" | awk '
+        /d=2 .*cont \[ 3 \]/ { in_ext = 1; next }
+        in_ext && /d=2 / { in_ext = 0 }
+        in_ext && /d=5 .*OBJECT/ {
+            sub(/^.*OBJECT[[:space:]]*:/, "")
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+            if ($0 == "X509v3 Basic Constraints" || $0 == "2.5.29.19") {
+                has_bc = 1
+            } else if ($0 == "X509v3 Name Constraints" || $0 == "2.5.29.30") {
+                has_nc = 1
+            } else if ($0 == "X509v3 Key Usage" || $0 == "2.5.29.15" \
+                || $0 == "X509v3 Subject Key Identifier" || $0 == "2.5.29.14" \
+                || $0 == "X509v3 Authority Key Identifier" || $0 == "2.5.29.35") {
+                # allowed
+            } else {
+                bad = 1
+            }
         }
-        END { exit((has_localhost && !bad_dns) ? 0 : 1) }
+        END { exit((has_bc && has_nc && !bad) ? 0 : 1) }
     '; then
-        echo "certificate must have Name Constraints Permitted strictly DNS:localhost" >&2
-        exit 1
+        echo "certificate contains disallowed or missing X.509 extensions" >&2
+        return 1
     fi
+
+    # 3) Per-extension basicConstraints check (CA:TRUE, pathlen:0)
+    local bc_ext
+    if ! bc_ext=$("$OPENSSL" x509 -in "$tmp" -noout -ext basicConstraints 2>/dev/null); then
+        echo "missing basicConstraints extension" >&2
+        return 1
+    fi
+    if ! printf '%s\n' "$bc_ext" | awk '
+        NR == 1 { if ($0 !~ /^X509v3 Basic Constraints:/) exit 1; next }
+        {
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+            if ($0 == "") next
+            lines++
+            if ($0 != "CA:TRUE, pathlen:0") exit 1
+        }
+        END { exit(lines == 1 ? 0 : 1) }
+    '; then
+        echo "basicConstraints must be strictly CA:TRUE, pathlen:0" >&2
+        return 1
+    fi
+
+    # 4) Per-extension nameConstraints check (Permitted: strictly DNS:localhost only; Excluded: IPv4+IPv6 all)
+    local nc_ext
+    if ! nc_ext=$("$OPENSSL" x509 -in "$tmp" -noout -ext nameConstraints 2>/dev/null); then
+        echo "missing nameConstraints extension" >&2
+        return 1
+    fi
+    if ! printf '%s\n' "$nc_ext" | awk '
+        NR == 1 { if ($0 !~ /^X509v3 Name Constraints:/) exit 1; next }
+        {
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+            if ($0 == "") next
+            if ($0 == "Permitted:") { section = "perm"; next }
+            if ($0 == "Excluded:") { section = "excl"; next }
+            if (section == "perm") {
+                perm_count++
+                if ($0 == "DNS:localhost") { has_localhost = 1 } else { bad = 1 }
+            } else if (section == "excl") {
+                if ($0 == "IP:0.0.0.0/0.0.0.0") { has_v4_excl = 1 }
+                else if ($0 == "IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0" || $0 == "IP:::/::") { has_v6_excl = 1 }
+                else { bad = 1 }
+            } else {
+                bad = 1
+            }
+        }
+        END { exit((!bad && perm_count == 1 && has_localhost && has_v4_excl && has_v6_excl) ? 0 : 1) }
+    '; then
+        echo "nameConstraints must permit strictly DNS:localhost and exclude all IPv4/IPv6" >&2
+        return 1
+    fi
+    return 0
+}
+
+install_trusted_ca_from_stdin() {
+    umask 077
+    local tmp
+    tmp=$(mktemp /tmp/localman-ca-verify.XXXXXX)
+    trap 'rm -f "$tmp"' EXIT
+
+    # Read up to 64KiB + 1 byte to reject oversized input
+    head -c 65537 > "$tmp"
+    verify_ca_pem_file "$tmp"
 
     install -o root -g root -m 0644 "$tmp" "$CA_DST"
     rm -f "$tmp"
     trap - EXIT
     exec "$UPDATE_CA"
+}
+
+install_site_cert_from_stdin() {
+    local domain="$1"
+    validate_localhost_domain "$domain"
+    if [ -L "$CA_DST" ] || [ ! -f "$CA_DST" ] || [ "$(stat -c %u "$CA_DST")" -ne 0 ]; then
+        echo "trusted LocalMan CA not installed" >&2
+        exit 1
+    fi
+
+    umask 077
+    local raw cert_tmp key_tmp
+    raw=$(mktemp /tmp/localman-site-tls.XXXXXX)
+    cert_tmp=$(mktemp /tmp/localman-site-cert.XXXXXX)
+    key_tmp=$(mktemp /tmp/localman-site-key.XXXXXX)
+    trap 'rm -f "$raw" "$cert_tmp" "$key_tmp"' EXIT
+
+    head -c 131073 > "$raw"
+    local sz
+    sz=$(wc -c < "$raw" | tr -d '[:space:]')
+    if [ "$sz" -eq 0 ] || [ "$sz" -gt 131072 ]; then
+        echo "invalid site TLS bundle size" >&2
+        exit 1
+    fi
+
+    awk '/^-----BEGIN CERTIFICATE-----$/{f=1} f{print} /^-----END CERTIFICATE-----$/{f=0}' "$raw" > "$cert_tmp"
+    awk '/^-----BEGIN (PRIVATE KEY|EC PRIVATE KEY|RSA PRIVATE KEY)-----$/{f=1} f{print} /^-----END (PRIVATE KEY|EC PRIVATE KEY|RSA PRIVATE KEY)-----$/{f=0}' "$raw" > "$key_tmp"
+
+    # Verify cert is signed by root-owned LocalMan CA and matches the requested domain
+    if ! "$OPENSSL" verify -CAfile "$CA_DST" -verify_hostname "$domain" "$cert_tmp" >/dev/null 2>&1; then
+        echo "site certificate failed verification against LocalMan CA for $domain" >&2
+        exit 1
+    fi
+    # Verify private key corresponds to the certificate public key
+    local pub_cert pub_key
+    pub_cert=$("$OPENSSL" x509 -in "$cert_tmp" -pubkey -noout 2>/dev/null)
+    pub_key=$("$OPENSSL" pkey -in "$key_tmp" -pubout 2>/dev/null)
+    if [ -z "$pub_cert" ] || [ "$pub_cert" != "$pub_key" ]; then
+        echo "private key does not match site certificate" >&2
+        exit 1
+    fi
+
+    if [ -L "$ROOT_TLS_DIR" ]; then
+        echo "refusing symlink ROOT_TLS_DIR" >&2
+        exit 1
+    fi
+    install -d -o root -g root -m 0700 "$ROOT_TLS_DIR"
+    install -o root -g root -m 0644 "$cert_tmp" "$ROOT_TLS_DIR/${domain}.pem"
+    install -o root -g root -m 0600 "$key_tmp" "$ROOT_TLS_DIR/${domain}.key"
+    rm -f "$raw" "$cert_tmp" "$key_tmp"
+    trap - EXIT
 }
 
 case "${1:-}" in
@@ -469,6 +606,10 @@ case "${1:-}" in
     trust-ca)
         [ "$#" -eq 1 ] || exit 1
         install_trusted_ca_from_stdin
+        ;;
+    install-site-cert)
+        [ "$#" -eq 2 ] || exit 1
+        install_site_cert_from_stdin "$2"
         ;;
     read-log)
         [ "$#" -eq 3 ] || exit 1

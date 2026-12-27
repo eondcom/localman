@@ -138,7 +138,7 @@ pub(crate) fn validate_grant_statement(grant: &str, expected_user: &str, expecte
         return Err(format!("disallowed privilege in GRANT: {privs}"));
     }
 
-    // 대상은 반드시 일반 DB의 `db`.* 만 허용 (*.* 및 시스템 DB 거부)
+    // 대상은 반드시 일반 DB의 `db`.* 만 허용 (*.*, 시스템 DB, 비이스케이프 _/% 와일드카드 거부)
     let obj = obj.trim();
     let Some(db_part) = obj.strip_suffix(".*") else {
         return Err(format!("GRANT object must target `db`.* only: {obj}"));
@@ -147,7 +147,22 @@ pub(crate) fn validate_grant_statement(grant: &str, expected_user: &str, expecte
         .strip_prefix('`')
         .and_then(|s| s.strip_suffix('`'))
         .unwrap_or(db_part);
-    let db_unescaped = db_raw.replace("\\_", "_");
+    // MySQL/MariaDB GRANT DB 패턴에서는 이스케이프되지 않은 '_'와 '%'가 와일드카드로 동작해
+    // `my_ql`.* 또는 `_____`.* 가 mysql.* 시스템 DB와 매칭될 수 있다.
+    // 따라서 '%'는 무조건 거부하고, '_'는 반드시 '\_' 형태로 이스케이프된 경우만 허용한다.
+    let mut db_unescaped = String::with_capacity(db_raw.len());
+    let mut chars = db_raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' => return Err(format!("wildcard '%' not allowed in GRANT database pattern: {db_raw}")),
+            '_' => return Err(format!("unescaped wildcard '_' not allowed in GRANT database pattern: {db_raw}")),
+            '\\' => match chars.next() {
+                Some('_') => db_unescaped.push('_'),
+                _ => return Err(format!("unsupported escape sequence in GRANT database pattern: {db_raw}")),
+            },
+            other => db_unescaped.push(other),
+        }
+    }
     validate_db_name(&db_unescaped)?;
     if matches!(
         db_unescaped.to_ascii_lowercase().as_str(),
@@ -561,6 +576,9 @@ mod tests {
             "GRANT ALL PRIVILEGES ON *.* TO 'app'@'localhost'",
             "GRANT SUPER, FILE ON `mydb`.* TO 'app'@'localhost'",
             "GRANT ALL PRIVILEGES ON `mysql`.* TO 'app'@'localhost'",
+            "GRANT ALL PRIVILEGES ON `my_ql`.* TO 'app'@'localhost'",
+            "GRANT ALL PRIVILEGES ON `_____`.* TO 'app'@'localhost'",
+            "GRANT ALL PRIVILEGES ON `my%`.* TO 'app'@'localhost'",
             "GRANT ALL PRIVILEGES ON `mydb`.* TO 'app'@'localhost' WITH GRANT OPTION",
             "GRANT ALL PRIVILEGES ON `mydb`.* TO 'other'@'localhost'",
             "GRANT ALL PRIVILEGES ON `mydb`.* TO 'app'@'localhost' -- comment",

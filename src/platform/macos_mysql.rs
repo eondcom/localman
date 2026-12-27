@@ -244,12 +244,20 @@ pub fn install() -> Result<String, String> {
     }
     start()?;
     if fresh {
+        use std::io::Write;
         let random_pw = generate_random_password();
-        let sql = format!("ALTER USER 'root'@'localhost' IDENTIFIED BY '{random_pw}';");
-        let out = Command::new(bin_dir().join("mysql"))
-            .args(["--socket", SOCKET, "-u", "root", "--skip-password", "-e", &sql])
-            .output()
+        let sql = format!("ALTER USER 'root'@'localhost' IDENTIFIED BY '{random_pw}';\n");
+        let mut child = Command::new(bin_dir().join("mysql"))
+            .args(["--socket", SOCKET, "-u", "root", "--skip-password"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| e.to_string())?;
+        if let Some(mut w) = child.stdin.take() {
+            w.write_all(sql.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
         if !out.status.success() {
             return Err(trf("root 비밀번호 설정 실패: {0}", &[&String::from_utf8_lossy(&out.stderr).trim()]));
         }
