@@ -10,15 +10,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::database::{DbEngine, backup_database, drop_database, import_sql, list_databases, load_db_connections};
+use super::database::{DbEngine, backup_database, drop_database, import_sql, list_databases, load_db_connections, mariadb_literal, validate_db_name};
 use super::db_users::{ensure_site_user_for, site_db_account};
 use super::deploy::{
-    DeployTarget, apply_auth, changed_files, check_db, dest, local_db, probe_shell, record_as, remote_dump_to, rsync_ssh, validate,
+    DeployTarget, apply_auth, changed_files, check_db, dest, local_db, probe_shell, record_as, remote_dump_to, rsync_ssh, validate, validate_remote_path,
 };
 use super::ProgressFn;
 use super::history::{Direction, now};
 use super::lan::human_bytes;
-use super::project::{ProjectDb, VhostProject, set_project_db};
+use super::project::{ProjectDb, VhostProject, set_project_db, valid_project_id};
 use super::settings::data_dir;
 use crate::i18n::{tr, trf};
 
@@ -92,6 +92,7 @@ fn receive(
     match probe_shell(t) {
         Ok(Some(info)) if info.rsync => {
             let root = info.root.ok_or_else(|| trf("서버에 웹 경로가 없습니다: {0}", &[&t.remote_path]))?;
+            validate_remote_path(&root)?;
             let mut t = t.clone();
             t.remote_path = root;
             progress(tr("rsync로 받는 중… (바뀐 파일만)").to_string(), None);
@@ -148,13 +149,17 @@ pub fn pull_files(p: &VhostProject, t: &DeployTarget, progress: &ProgressFn) -> 
 
 /// 로컬 DB 의 표 수
 fn list_tables_count(user: &str, password: &str, db: &str, engine: DbEngine) -> Option<usize> {
+    let db = validate_db_name(db).ok()?;
     let out = match engine {
-        DbEngine::MariaDb => Command::new("mysql")
-            .env("MYSQL_PWD", password)
-            .args([&format!("-u{user}"), "-N", "-B", "-e"])
-            .arg(format!("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '{}'", db.replace('\'', "")))
-            .output()
-            .ok()?,
+        DbEngine::MariaDb => {
+            let escaped = mariadb_literal(db).ok()?;
+            Command::new("mysql")
+                .env("MYSQL_PWD", password)
+                .args(["-u", user, "-N", "-B", "-e"])
+                .arg(format!("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '{escaped}'"))
+                .output()
+                .ok()?
+        }
         DbEngine::PostgreSql => Command::new("psql")
             .env("PGPASSWORD", password)
             .args(["-h", "127.0.0.1", "-U", user, "-d", db, "-At", "-c", "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public'"])
@@ -177,17 +182,19 @@ pub fn default_local_db_name(p: &VhostProject, t: &DeployTarget) -> String {
 
 fn backups_dir() -> Result<PathBuf, String> {
     let dir = data_dir().join("pull-backups");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    super::ensure_private_dir(&dir)?;
     Ok(dir)
 }
 
 /// 서버 DB 를 이 PC 의 `local_name` DB 에 넣는다 (그 DB 는 서버 것과 똑같아진다)
 pub fn pull_database(p: &VhostProject, t: &DeployTarget, local_name: &str, progress: &ProgressFn) -> Result<Vec<String>, String> {
-    check_db(t)?;
+    valid_project_id(&p.id)?;
     let local_name = local_name.trim();
-    if local_name.is_empty() || local_name.contains(['`', '/', '\\', '\'', '"']) {
+    if validate_db_name(local_name).is_err() {
         return Err(tr("넣을 로컬 DB 이름을 확인하세요.").into());
     }
+    check_db(t)?;
+    let remote_db = validate_db_name(t.db_name.trim())?;
     let engine = local_db(p).map(|d| d.engine).unwrap_or(DbEngine::MariaDb);
     let creds = load_db_connections()
         .into_iter()
@@ -198,7 +205,7 @@ pub fn pull_database(p: &VhostProject, t: &DeployTarget, local_name: &str, progr
     let mut log = Vec::new();
 
     // 1) 서버 DB 받기 (받은 덤프는 보관한다)
-    let server_dump = dir.join(format!("{}-server-{}-{stamp}.sql", p.id, t.db_name.trim()));
+    let server_dump = dir.join(format!("{}-server-{remote_db}-{stamp}.sql", p.id));
     // 덤프하는 동안 받은 크기를 알린다 (전체 크기는 미리 알 수 없다)
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watcher = {
@@ -296,6 +303,26 @@ mod tests {
         assert!(a[a.len() - 1].ends_with('/'));
     }
 
+    #[test]
+    fn pull_database_rejects_unsafe_local_db_names() {
+        let p = project(ProjectType::Php, "/srv/site", "", 80);
+        let t = DeployTarget {
+            ssh_host: "example.com".into(),
+            ssh_port: 22,
+            ssh_user: "u".into(),
+            remote_path: "/var/www/site".into(),
+            db_host: "db.example.com".into(),
+            db_user: "u".into(),
+            db_name: "prod_db".into(),
+            ..Default::default()
+        };
+        for bad in ["", "-eSELECT 1", "db; DROP DATABASE x;", "../evil", "a b"] {
+            assert!(
+                pull_database(&p, &t, bad, &crate::domain::no_progress()).is_err(),
+                "local_name should be rejected: {bad}"
+            );
+        }
+    }
 }
 
 

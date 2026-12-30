@@ -8,7 +8,7 @@
 //! 키는 이 PC 밖으로 내보내지 않는다(백업 묶음에도 담지 않는다).
 
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
+    BasicConstraints, Certificate, CertificateParams, CidrSubnet, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, KeyPair, KeyUsagePurpose, NameConstraints,
 };
 use serde::{Deserialize, Serialize};
@@ -50,18 +50,12 @@ struct Meta {
     not_after: i64,
 }
 
-/// 비밀 키 파일은 소유자만 읽게 쓴다.
+/// 비밀 키 파일은 생성 시점부터 소유자만 읽도록(0600, O_EXCL) 원자적으로 쓴다.
 fn write_private(path: &Path, data: &str) -> Result<(), String> {
-    fs::write(path, data).map_err(|e| trf("{0} 쓰기 실패: {1}", &[&path.display(), &e]))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    super::write_atomic_private(path, data.as_bytes())
 }
 
-fn ca_params(common_name: &str, not_after: OffsetDateTime) -> CertificateParams {
+pub(crate) fn ca_params(common_name: &str, not_after: OffsetDateTime) -> CertificateParams {
     let mut p = CertificateParams::default();
     let mut dn = DistinguishedName::new();
     dn.push(DnType::OrganizationName, "LocalMan");
@@ -71,7 +65,10 @@ fn ca_params(common_name: &str, not_after: OffsetDateTime) -> CertificateParams 
     p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign, KeyUsagePurpose::DigitalSignature];
     p.name_constraints = Some(NameConstraints {
         permitted_subtrees: vec![GeneralSubtree::DnsName("localhost".into())],
-        excluded_subtrees: vec![],
+        excluded_subtrees: vec![
+            GeneralSubtree::IpAddress(CidrSubnet::V4([0; 4], [0; 4])),
+            GeneralSubtree::IpAddress(CidrSubnet::V6([0; 16], [0; 16])),
+        ],
     });
     p.not_before = OffsetDateTime::now_utc() - Duration::days(1);
     p.not_after = not_after;
@@ -102,12 +99,7 @@ pub fn ensure_ca() -> Result<(), String> {
     if ca_exists() {
         return Ok(());
     }
-    let host = std::process::Command::new("hostname")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    let common_name = format!("LocalMan Local CA ({host})");
+    let common_name = "LocalMan Local CA".to_string();
     let not_after = OffsetDateTime::now_utc() + Duration::days(365 * CA_YEARS);
     let key = KeyPair::generate().map_err(|e| trf("CA 키 생성 실패: {0}", &[&e]))?;
     let cert = ca_params(&common_name, not_after)
@@ -235,6 +227,7 @@ mod tests {
         };
         assert!(verify("demo.localhost"), "다시 불러온 CA 로 서명한 인증서가 검증되지 않습니다");
         assert!(!verify("example.com"), "이름 제약이 걸려 있지 않습니다");
+        assert!(!verify("1.1.1.1"), "IP 주소 제약이 걸려 있지 않습니다");
         let _ = fs::remove_dir_all(&dir);
     }
 }

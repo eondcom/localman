@@ -9,7 +9,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::database::{DbEngine, load_db_connections};
+use super::database::{
+    DbEngine, load_db_connections, mariadb_literal, validate_db_name, validate_db_user, validate_table_prefix,
+};
 use super::db_users::{SiteDbAccount, ensure_site_user_for, site_db_account};
 use super::project::VhostProject;
 use super::settings::load_settings;
@@ -72,23 +74,20 @@ pub fn localized_excludes(p: &VhostProject) -> Vec<String> {
 
 // ── DB 실행 ─────────────────────────────────────────────────────────────
 
-fn sql_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "\\'")
+fn sql_str(s: &str) -> Result<String, String> {
+    mariadb_literal(s)
 }
 
-fn ident(s: &str) -> String {
-    s.replace('`', "")
-}
-
-/// 이 PC 의 DB 에 관리자로 SQL 을 돌린다 (표준입력으로 — 비밀번호는 명령줄에 남기지 않는다)
+/// 이 PC 의 DB 에 관리자로 SQL 을 돌린다 (표준입력으로 - 비밀번호는 명령줄에 남기지 않는다)
 fn run_sql(db: &str, sql: &str) -> Result<String, String> {
     use std::io::Write;
+    let db = validate_db_name(db)?;
     let c = load_db_connections()
         .into_iter()
         .find(|c| c.engine == DbEngine::MariaDb)
         .ok_or(tr("로컬 DB 접속 정보가 없습니다. 데이터베이스 탭에서 먼저 연결하세요."))?;
     let mut child = Command::new("mysql")
-        .args([&format!("-u{}", c.user), "-N", "-B", "--default-character-set=utf8mb4", db])
+        .args(["-u", &c.user, "-N", "-B", "--default-character-set=utf8mb4", "--", db])
         .env("MYSQL_PWD", &c.password)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -108,6 +107,7 @@ fn run_sql(db: &str, sql: &str) -> Result<String, String> {
 fn db_and_prefix(p: &VhostProject, kind: SiteKind) -> Result<(String, String), String> {
     let root = Path::new(&p.path);
     let acc = site_db_account(root).ok_or(tr("사이트 설정 파일에서 DB 정보를 찾지 못했습니다."))?;
+    let db = validate_db_name(acc.database.trim())?.to_string();
     let text = fs::read_to_string(root.join(kind.config_file())).unwrap_or_default();
     let prefix = match kind {
         SiteKind::Rhymix => php_value_after(&text, "'master'", "prefix").unwrap_or_else(|| "rx_".into()),
@@ -116,7 +116,8 @@ fn db_and_prefix(p: &VhostProject, kind: SiteKind) -> Result<(String, String), S
     };
     // XE 는 접두어를 'xe' 처럼 _ 없이 적기도 한다
     let prefix = if kind != SiteKind::WordPress && !prefix.ends_with('_') { format!("{prefix}_") } else { prefix };
-    Ok((acc.database, ident(&prefix)))
+    let valid_prefix = validate_table_prefix(&prefix)?.to_string();
+    Ok((db, valid_prefix))
 }
 
 // ── 관리자 ──────────────────────────────────────────────────────────────
@@ -169,15 +170,15 @@ pub fn set_admin_password(p: &VhostProject, target: Target, login: &str, passwor
             let hash = bcrypt::hash_with_result(password, 10).map_err(|e| e.to_string())?.format_for_version(bcrypt::Version::TwoY);
             format!(
                 "UPDATE `{pre}member` SET password = '{}' WHERE user_id = '{}'; SELECT ROW_COUNT();",
-                sql_str(&hash),
-                sql_str(login)
+                sql_str(&hash)?,
+                sql_str(login)?
             )
         }
-        // 해시는 여기서 만든다 — 비밀번호 원문이 SQL·명령줄에 실리지 않게
+        // 해시는 여기서 만든다 - 비밀번호 원문이 SQL/명령줄에 실리지 않게
         SiteKind::WordPress => format!(
             "UPDATE `{pre}users` SET user_pass = '{:x}' WHERE user_login = '{}'; SELECT ROW_COUNT();",
             md5::compute(password.as_bytes()),
-            sql_str(login)
+            sql_str(login)?
         ),
     };
     let changed = exec(target, &db, &sql)?.trim().lines().last().unwrap_or("").trim().parse::<i64>().unwrap_or(0);
@@ -332,6 +333,8 @@ pub fn localize(p: &VhostProject, s: &LocalDbSettings) -> Result<Vec<String>, St
     if db.is_empty() || user.is_empty() {
         return Err(tr("DB 이름과 사용자를 입력하세요.").into());
     }
+    validate_db_name(db)?;
+    validate_db_user(user)?;
     let file = Path::new(&p.path).join(kind.config_file());
     let mut text = fs::read_to_string(&file).map_err(|e| trf("{0} 읽기 실패: {1}", &[&file.display(), &e]))?;
     let url = local_url(p);
@@ -397,11 +400,11 @@ pub fn localize(p: &VhostProject, s: &LocalDbSettings) -> Result<Vec<String>, St
         let sql = match kind {
             SiteKind::WordPress => Some(format!(
                 "UPDATE `{pre}options` SET option_value = '{}' WHERE option_name IN ('siteurl', 'home');",
-                sql_str(url.trim_end_matches('/'))
+                sql_str(url.trim_end_matches('/'))?
             )),
             SiteKind::Rhymix => Some(format!(
                 "UPDATE `{pre}domains` SET domain = '{}', http_port = NULL, https_port = NULL, security = '{}' WHERE is_default_domain = 'Y';",
-                sql_str(&domain),
+                sql_str(&domain)?,
                 if https { "always" } else { "none" }
             )),
             SiteKind::Xe => None,
@@ -467,6 +470,18 @@ mod tests {
         assert!(t.contains("define( 'DB_NAME', 'local' );"));
         assert!(t.contains("define('DB_PASSWORD', 'x\\'y');"));
         assert_eq!(wp_table_prefix(&t).as_deref(), Some("wpx_"));
+    }
+
+    #[test]
+    fn rejects_malicious_wp_table_prefix_sqli() {
+        let dir = crate::domain::test_util::TmpDir::new("wp-sqli");
+        dir.write(
+            "wp-config.php",
+            "<?php\ndefine('DB_NAME', 'wpdb');\ndefine('DB_USER', 'wpuser');\ndefine('DB_PASSWORD', 'pw');\ndefine('DB_HOST', 'localhost');\n$table_prefix = \"wp_' OR 1=1; DROP TABLE x;-- \";\n",
+        );
+        let p = crate::domain::test_util::project(crate::domain::project::ProjectType::Php, &dir.path(), "", 80);
+        assert!(db_and_prefix(&p, SiteKind::WordPress).is_err());
+        assert!(list_admins(&p, Target::Local).is_err());
     }
 }
 

@@ -4,14 +4,14 @@
 //! (화면에서 확인을 거쳐야 하는 동작). 결과에 비밀번호는 담지 않는다.
 
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
-use super::database::{DbEngine, backup_database, create_database, list_databases, load_db_connections, postgres_can_connect};
+use super::database::{DbEngine, backup_database, create_database, list_databases, load_db_connections, postgres_can_connect, validate_db_name};
 use super::deploy::load_target;
-use super::project::{ProjectType, VhostProject, add_project, auto_assign_port, list_projects, port_is_free};
+use super::project::{ProjectType, VhostProject, add_project, auto_assign_port, list_projects, port_is_free, validate_project};
 use super::pull::{default_local_db_name, pull_database, pull_files};
 use super::server::{ServerStatus, server_status, start_server, stop_server};
-use super::settings::data_dir;
+use super::settings::{data_dir, load_settings};
 use crate::platform::{ServiceStatus, get_service_status, toggle_service};
 
 pub struct Tool {
@@ -219,9 +219,149 @@ fn creds(engine: DbEngine) -> Result<(String, String), String> {
     Err("no saved DB connection — connect once in LocalMan's Database tab".to_string())
 }
 
-/// DB·폴더 이름에 쓸 수 있는 글자인지
+/// DB 이름에 쓸 수 있는 안전한 식별자인지 검증한다 (선두 `-` 금지).
 fn safe_name(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    validate_db_name(s).is_ok()
+}
+
+/// MCP/HTTP API add_project 가 허용하는 개발 작업 루트 목록을 반환한다.
+pub(crate) fn allowed_dev_roots_with(configured: &[String], home: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if !configured.is_empty() {
+        for raw in configured {
+            let p = Path::new(raw.trim());
+            if !p.is_absolute() || p == Path::new("/") {
+                continue;
+            }
+            if home.is_some_and(|h| p == h) {
+                continue;
+            }
+            roots.push(p.to_path_buf());
+        }
+    } else if let Some(h) = home {
+        for sub in ["dev", "Projects", "projects", "workspace", "Sites", "localman-received"] {
+            roots.push(h.join(sub));
+        }
+    }
+    roots
+}
+
+/// add_project.path 가 허용된 개발 작업 폴더 하위인지 엄격히 검증한다.
+/// 루트(/), 홈 디렉토리 자체, 숨김 폴더(.), Library 하위를 모두 거부한다.
+pub(crate) fn validate_allowed_project_path_with(
+    path: &str,
+    configured_roots: &[String],
+    home: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let p = Path::new(path);
+    if !p.is_absolute() || !p.is_dir() {
+        return Err(format!("path must be an existing absolute folder: {path}"));
+    }
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("path must not contain '..'".into());
+    }
+    let canon = std::fs::canonicalize(p).map_err(|e| format!("cannot resolve path {path}: {e}"))?;
+    if canon == Path::new("/") {
+        return Err("path must not be filesystem root '/'".into());
+    }
+    let home_canon = home.and_then(|h| std::fs::canonicalize(h).ok());
+    if let Some(hc) = &home_canon {
+        if canon == *hc {
+            return Err("path must not be home directory itself".into());
+        }
+        if let Ok(rel_home) = canon.strip_prefix(hc) {
+            for (idx, comp) in rel_home.components().enumerate() {
+                let s = comp.as_os_str().to_string_lossy();
+                if s.starts_with('.') {
+                    return Err(format!("hidden directory not allowed for MCP add_project: {path}"));
+                }
+                if idx == 0 && s.eq_ignore_ascii_case("Library") {
+                    return Err(format!("Library directory not allowed for MCP add_project: {path}"));
+                }
+            }
+        }
+    }
+    let roots = allowed_dev_roots_with(configured_roots, home);
+    let mut allowed = false;
+    for r in &roots {
+        if let Ok(rc) = std::fs::canonicalize(r) {
+            if canon.starts_with(&rc) && canon != rc {
+                allowed = true;
+                break;
+            }
+        }
+    }
+    if !allowed {
+        return Err(format!(
+            "path is outside allowed development roots (configure allowed_project_roots in settings.json): {path}"
+        ));
+    }
+    Ok(canon)
+}
+
+/// eondctl 의 운영 배포 액션인지 판별한다.
+pub(crate) fn is_eondctl_deploy_action(action: &str) -> bool {
+    matches!(action, "full" | "backend" | "frontend" | "quick")
+}
+
+/// 예약 작업 로그 경로가 허용된 로그 디렉토리 하위이면서 .log/.txt 일반 파일인지 엄격히 검증한다.
+pub(crate) fn validate_job_log_path(project_path: &str, log_path: &str) -> Result<PathBuf, String> {
+    if log_path.is_empty() || log_path.contains('\0') {
+        return Err("invalid job log path".into());
+    }
+    let p = Path::new(log_path);
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("job log path must not contain '..'".into());
+    }
+    let canon = std::fs::canonicalize(p)
+        .map_err(|_| format!("job log file does not exist or cannot be resolved: {log_path}"))?;
+    if !canon.is_file() {
+        return Err("job log path must point to a regular file".into());
+    }
+
+    let home_canon = dirs::home_dir().and_then(|h| std::fs::canonicalize(h).ok());
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(pr) = std::fs::canonicalize(project_path) {
+        let is_root_or_home = pr == Path::new("/") || home_canon.as_ref().is_some_and(|hc| *hc == pr);
+        if !is_root_or_home {
+            allowed_roots.push(pr);
+        }
+    }
+    if let Ok(sl) = std::fs::canonicalize(data_dir().join("server-logs")) {
+        allowed_roots.push(sl);
+    }
+    if let Ok(dl) = std::fs::canonicalize(data_dir().join("logs")) {
+        allowed_roots.push(dl);
+    }
+    if let Some(home) = dirs::home_dir() {
+        if let Ok(ll) = std::fs::canonicalize(home.join("Library/Logs")) {
+            allowed_roots.push(ll);
+        }
+    }
+    if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        return Err(format!("job log path is outside allowed log directories: {log_path}"));
+    }
+
+    let fname = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if fname.starts_with('.') {
+        return Err(format!("refusing to read hidden file as job log: {fname}"));
+    }
+    let ext = canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "log" | "txt") {
+        return Err(format!("job log must have .log or .txt extension: {fname}"));
+    }
+    if fname.contains(".env") || fname.contains("secret") || fname.contains("credential") || fname.contains("password") {
+        return Err(format!("refusing to read sensitive file as job log: {fname}"));
+    }
+    Ok(canon)
 }
 
 /// 도구를 실행한다. 결과는 JSON (사람이 읽을 log 줄 포함).
@@ -262,11 +402,15 @@ pub fn call(name: &str, args: &Value) -> Result<Value, String> {
                 return Err("id: use lowercase letters, digits and -".into());
             }
             let path = required(args, "path")?;
-            if !Path::new(path).is_absolute() || !Path::new(path).is_dir() {
-                return Err(format!("path must be an existing absolute folder: {path}"));
-            }
+            let settings = load_settings();
+            let home = dirs::home_dir();
+            let canon_path = validate_allowed_project_path_with(path, &settings.allowed_project_roots, home.as_deref())?;
+            let path = canon_path.to_string_lossy().to_string();
             if list_projects().iter().any(|p| p.id == id) {
                 return Err(format!("project already exists: {id}"));
+            }
+            if str_arg(args, "start_command").is_some() {
+                return Err("start_command cannot be specified via MCP/API; LocalMan auto-detects the command or configure it in the GUI".into());
             }
             let project_type = match str_arg(args, "type").unwrap_or("php") {
                 "php" => ProjectType::Php,
@@ -288,15 +432,15 @@ pub fn call(name: &str, args: &Value) -> Result<Value, String> {
                     p
                 }
             };
-            let start_command = match str_arg(args, "start_command") {
-                Some(c) => c.replace("{port}", &port.to_string()),
-                None if project_type.is_proxied() => super::detect::auto_detect_start_command(path, port),
-                None => String::new(),
+            let start_command = match project_type {
+                ProjectType::Php => String::new(),
+                ProjectType::NextJs => super::detect::auto_detect_next_command(&path, port),
+                ProjectType::Python => super::detect::auto_detect_start_command(&path, port),
             };
             let p = VhostProject {
                 id: id.clone(),
                 name: str_arg(args, "name").unwrap_or(&id).to_string(),
-                path: path.to_string(),
+                path,
                 domain: match str_arg(args, "domain") {
                     Some(d) => {
                         let d = super::project::valid_domain(d)?;
@@ -313,6 +457,7 @@ pub fn call(name: &str, args: &Value) -> Result<Value, String> {
                 app_dir: String::new(),
                 db: None,
             };
+            validate_project(&p)?;
             let url = format!("http://{}", p.domain);
             add_project(p)?;
             Ok(json!({ "id": id, "url": url }))
@@ -358,7 +503,7 @@ pub fn call(name: &str, args: &Value) -> Result<Value, String> {
             }
             let (u, pw) = creds(engine)?;
             let dir = data_dir().join("backups");
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            super::ensure_private_dir(&dir)?;
             let file = dir.join(format!("{db}-{}.sql", super::history::now()));
             backup_database(engine, &u, &pw, db, &file.to_string_lossy())?;
             Ok(json!({ "file": file }))
@@ -378,6 +523,7 @@ pub fn call(name: &str, args: &Value) -> Result<Value, String> {
             }
             if db {
                 let local = str_arg(args, "local_db").map(str::to_string).unwrap_or_else(|| default_local_db_name(&p, &t));
+                validate_db_name(&local)?;
                 log.extend(pull_database(&p, &t, &local, &super::no_progress())?);
             }
             Ok(json!({ "log": log }))
@@ -395,36 +541,70 @@ pub fn call(name: &str, args: &Value) -> Result<Value, String> {
             ))
         }
         "set_job" => {
+            if !load_settings().mcp_allow_jobs {
+                return Err("set_job via MCP/API is disabled by default (enable mcp_allow_jobs in settings.json)".into());
+            }
             let p = find_project(required(args, "id")?)?;
             let label = required(args, "label")?;
+            if !super::jobs::safe_label(label) {
+                return Err("invalid job label".into());
+            }
             let on = args.get("enabled").and_then(|v| v.as_bool()).ok_or("enabled: true/false")?;
             super::jobs::set_job(&p.path, label, on)?;
             Ok(json!({ "label": label, "enabled": on }))
         }
         "run_job" => {
+            if !load_settings().mcp_allow_jobs {
+                return Err("run_job via MCP/API is disabled by default (enable mcp_allow_jobs in settings.json)".into());
+            }
             let p = find_project(required(args, "id")?)?;
             let label = required(args, "label")?;
+            if !super::jobs::safe_label(label) {
+                return Err("invalid job label".into());
+            }
             super::jobs::run_job(&p.path, label)?;
             Ok(json!({ "label": label, "started": true }))
         }
         "read_log" => {
             let p = find_project(required(args, "id")?)?;
             let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(100).clamp(1, 2000) as usize;
-            // 경로는 받지 않는다 — 프로젝트·작업에 정해진 로그만 읽는다
-            let path = match required(args, "kind")? {
-                "server" => super::server::server_log_path(&p.id).to_string_lossy().to_string(),
-                "error" => crate::platform::error_log_path(&p.id),
+            // 경로는 받지 않는다 - 프로젝트/작업에 정해진 허용 로그만 읽는다
+            match required(args, "kind")? {
+                "server" => {
+                    let path = super::server::server_log_path(&p.id).to_string_lossy().to_string();
+                    let text = crate::platform::read_log_direct(&path, lines)?;
+                    Ok(json!({ "path": path, "text": text }))
+                }
+                "error" => {
+                    let path = crate::platform::error_log_path(&p.id);
+                    let text = crate::platform::read_log(&path, lines)?;
+                    Ok(json!({ "path": path, "text": text }))
+                }
                 "job" => {
                     let label = required(args, "label")?;
+                    if !super::jobs::safe_label(label) {
+                        return Err("invalid job label".into());
+                    }
                     let job = super::jobs::list_jobs(&p.path).into_iter().find(|j| j.label == label).ok_or_else(|| format!("no such job: {label}"))?;
-                    job.log.ok_or("this job has no StandardOutPath/StandardErrorPath")?
+                    let raw_path = job.log.ok_or("this job has no StandardOutPath/StandardErrorPath")?;
+                    let canon = validate_job_log_path(&p.path, &raw_path)?;
+                    let path_str = canon.to_string_lossy().to_string();
+                    let text = crate::platform::read_log_direct(&path_str, lines)?;
+                    Ok(json!({ "path": path_str, "text": text }))
                 }
-                o => return Err(format!("unknown kind: {o}")),
-            };
-            let text = crate::platform::read_log(&path, lines)?;
-            Ok(json!({ "path": path, "text": text }))
+                o => Err(format!("unknown kind: {o}")),
+            }
         }
-        "eondctl" => super::eondctl::run(required(args, "action")?, args.get("lines").and_then(Value::as_u64)),
+        "eondctl" => {
+            let action = required(args, "action")?;
+            if is_eondctl_deploy_action(action) && !load_settings().mcp_allow_deploy {
+                return Err(format!("eondctl deploy action '{action}' via MCP/API is disabled by default (enable mcp_allow_deploy in settings.json)"));
+            }
+            super::eondctl::run(
+                action,
+                args.get("lines").and_then(Value::as_u64).map(|n| n.clamp(1, 2000)),
+            )
+        }
         "eondctl_status" => Ok(super::eondctl::describe()),
         _ => Err(format!("unknown tool: {name}")),
     }
@@ -449,6 +629,81 @@ mod tests {
     fn rejects_unknown_and_unsafe_input() {
         assert!(call("drop_database", &json!({})).is_err());
         assert!(call("create_database", &json!({ "name": "x; DROP" })).is_err());
+        assert!(call("create_database", &json!({ "name": "-eSELECT" })).is_err());
         assert!(call("add_project", &json!({ "id": "../x", "path": "/tmp" })).is_err());
+        assert!(call("add_project", &json!({ "id": "ok-app", "path": "/tmp", "type": "python", "start_command": "python3 -c__import__('os').system('id')" })).is_err());
+        assert!(call("add_project", &json!({ "id": "ok-app", "path": "/tmp", "type": "python", "start_command": "node -pe 1" })).is_err());
+        assert!(call("add_project", &json!({ "id": "ok-app", "path": "/tmp", "type": "nextjs", "start_command": "npx -y evil" })).is_err());
+        assert!(is_eondctl_deploy_action("full"));
+        assert!(is_eondctl_deploy_action("backend"));
+        assert!(is_eondctl_deploy_action("frontend"));
+        assert!(is_eondctl_deploy_action("quick"));
+        assert!(!is_eondctl_deploy_action("status"));
+        assert!(!is_eondctl_deploy_action("dry-run"));
+        // Default settings block set_job, run_job, and eondctl deploy actions via MCP
+        let def = crate::domain::settings::Settings::default();
+        assert!(!def.mcp_allow_jobs);
+        assert!(!def.mcp_allow_deploy);
+    }
+
+    #[test]
+    fn project_path_must_be_inside_allowed_dev_roots() {
+        let fake_home = crate::domain::test_util::TmpDir::new("mcp-home");
+        fake_home.mkdir("dev/myapp");
+        fake_home.mkdir(".ssh");
+        fake_home.mkdir("Library/LaunchAgents");
+        fake_home.mkdir("Documents/other");
+
+        assert!(validate_allowed_project_path_with(
+            &fake_home.0.join("dev/myapp").to_string_lossy(),
+            &[],
+            Some(&fake_home.0),
+        ).is_ok());
+
+        for bad in [
+            PathBuf::from("/"),
+            fake_home.0.clone(),
+            fake_home.0.join("dev"),
+            fake_home.0.join(".ssh"),
+            fake_home.0.join("Library/LaunchAgents"),
+            fake_home.0.join("Documents/other"),
+        ] {
+            assert!(
+                validate_allowed_project_path_with(&bad.to_string_lossy(), &[], Some(&fake_home.0)).is_err(),
+                "path should be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn job_log_validation_allows_only_log_txt_and_blocks_sensitive_and_root_paths() {
+        let proj = crate::domain::test_util::TmpDir::new("joblog-proj");
+        let outside = crate::domain::test_util::TmpDir::new("joblog-out");
+        proj.write("logs/worker.log", "ok\n");
+        proj.write("logs/notes.txt", "ok\n");
+        proj.write("production.env", "KEY=dummy\n");
+        proj.write(".npmrc", "token=x\n");
+        proj.write(".pgpass", "pw\n");
+        proj.write(".hidden.log", "secret\n");
+        proj.write("tls/site.key", "dummy\n");
+        outside.write("secret.log", "outside\n");
+
+        assert!(validate_job_log_path(&proj.path(), &proj.0.join("logs/worker.log").to_string_lossy()).is_ok());
+        assert!(validate_job_log_path(&proj.path(), &proj.0.join("logs/notes.txt").to_string_lossy()).is_ok());
+        assert!(validate_job_log_path(&proj.path(), "/etc/hosts").is_err());
+        assert!(validate_job_log_path("/", "/etc/hosts").is_err());
+        assert!(validate_job_log_path(&proj.path(), &outside.0.join("secret.log").to_string_lossy()).is_err());
+        assert!(validate_job_log_path(&proj.path(), &proj.0.join("production.env").to_string_lossy()).is_err());
+        assert!(validate_job_log_path(&proj.path(), &proj.0.join(".npmrc").to_string_lossy()).is_err());
+        assert!(validate_job_log_path(&proj.path(), &proj.0.join(".pgpass").to_string_lossy()).is_err());
+        assert!(validate_job_log_path(&proj.path(), &proj.0.join(".hidden.log").to_string_lossy()).is_err());
+        assert!(validate_job_log_path(&proj.path(), &proj.0.join("tls/site.key").to_string_lossy()).is_err());
+
+        #[cfg(unix)]
+        {
+            let sym = proj.0.join("logs/escape.log");
+            std::os::unix::fs::symlink(outside.0.join("secret.log"), &sym).unwrap();
+            assert!(validate_job_log_path(&proj.path(), &sym.to_string_lossy()).is_err());
+        }
     }
 }

@@ -13,9 +13,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::database::{DbEngine, load_db_connections};
+use super::database::{DbEngine, load_db_connections, validate_db_name};
 use super::history::{Direction, TransferRecord, append_history, now};
-use super::project::{ProjectDb, VhostProject};
+use super::project::{ProjectDb, VhostProject, valid_project_id};
 use super::settings::data_dir;
 use super::usage::{detect_db, effective_db};
 use crate::i18n::{tr, trf};
@@ -147,32 +147,73 @@ pub fn save_target(id: &str, t: &DeployTarget) -> Result<(), String> {
     let mut all = load_all();
     all.insert(id.to_string(), t.clone());
     let path = store_path();
-    super::write_atomic(&path, serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    super::write_atomic_private(&path, serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?.as_bytes())?;
+    Ok(())
+}
+
+/// 원격 셸/SSH 경로 안전성 검증 (probe_shell 이 반환한 경로 재검증에도 사용).
+pub(super) fn validate_remote_path(path: &str) -> Result<(), String> {
+    use std::path::Component;
+    let bad = |s: &str| s.chars().any(|c| c.is_control() || c.is_whitespace() || "'\"`$;&|<>\\".contains(c));
+    if !path.starts_with('/') {
+        return Err(tr("웹 경로는 /로 시작하는 절대 경로여야 합니다 (예: /var/www/site).").into());
+    }
+    if bad(path) {
+        return Err(tr("웹 경로에 공백이나 따옴표 같은 특수문자를 쓸 수 없습니다.").into());
+    }
+    if path.trim_end_matches('/').is_empty() {
+        return Err(tr("웹 경로로 / 를 쓸 수 없습니다.").into());
+    }
+    if Path::new(path).components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("remote_path must not contain '..' components".into());
     }
     Ok(())
 }
 
 pub(super) fn validate(t: &DeployTarget) -> Result<(), String> {
-    let bad = |s: &str| s.chars().any(|c| c.is_whitespace() || "'\"`$;&|<>\\".contains(c));
-    if t.ssh_host.trim().is_empty() || t.ssh_user.trim().is_empty() {
+    let bad = |s: &str| s.chars().any(|c| c.is_control() || c.is_whitespace() || "'\"`$;&|<>\\".contains(c));
+    let ssh_host = t.ssh_host.trim();
+    let ssh_user = t.ssh_user.trim();
+    if ssh_host.is_empty() || ssh_user.is_empty() {
         return Err(tr("서버 주소와 SSH 사용자를 입력하세요.").into());
     }
-    if bad(&t.ssh_host) || bad(&t.ssh_user) {
+    if bad(ssh_host) || bad(ssh_user) || ssh_host.starts_with('-') || ssh_user.starts_with('-') || ssh_host.contains('@') || ssh_user.contains('@') {
         return Err(tr("서버 주소·사용자에 공백이나 특수문자를 쓸 수 없습니다.").into());
     }
-    if !t.remote_path.starts_with('/') {
-        return Err(tr("웹 경로는 /로 시작하는 절대 경로여야 합니다 (예: /var/www/site).").into());
+    let ssh_key = t.ssh_key.trim();
+    if !ssh_key.is_empty() {
+        if ssh_key.starts_with('-')
+            || ssh_key
+                .chars()
+                .any(|c| c.is_control() || "'\"`$;&|<>".contains(c))
+        {
+            return Err("invalid ssh_key path".into());
+        }
     }
-    // 원격 셸과 rsync 가 경로를 다르게 해석하지 않도록 공백·따옴표 등은 막는다
-    if bad(&t.remote_path) {
-        return Err(tr("웹 경로에 공백이나 따옴표 같은 특수문자를 쓸 수 없습니다.").into());
+    validate_remote_path(&t.remote_path)?;
+    if t.db_password.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err("db_password must not contain newline or NUL characters".into());
     }
-    if t.remote_path.trim_end_matches('/').is_empty() {
-        return Err(tr("웹 경로로 / 를 쓸 수 없습니다.").into());
+    let db_host = t.db_host.trim();
+    if !db_host.is_empty() && (db_host.starts_with('-') || bad(db_host)) {
+        return Err("invalid db_host".into());
+    }
+    let db_user = t.db_user.trim();
+    if !db_user.is_empty() && (db_user.starts_with('-') || bad(db_user)) {
+        return Err("invalid db_user".into());
+    }
+    let db_name = t.db_name.trim();
+    if !db_name.is_empty() {
+        validate_db_name(db_name)?;
+    }
+    let local_db_name = t.local_db.trim();
+    if !local_db_name.is_empty() {
+        validate_db_name(local_db_name)?;
+    }
+    for e in t.excludes.iter().chain(t.pull_excludes.iter()) {
+        if e.chars().any(|c| c.is_control()) {
+            return Err("exclude patterns must not contain control characters".into());
+        }
     }
     Ok(())
 }
@@ -207,7 +248,7 @@ pub(super) fn apply_auth(c: &mut Command, t: &DeployTarget) -> Result<(), String
     let script = data_dir().join("askpass.sh");
     if !script.exists() {
         fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
-        fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$LOCALMAN_SSH_PW\"\n").map_err(|e| e.to_string())?;
+        super::write_atomic_private(&script, b"#!/bin/sh\nprintf '%s\\n' \"$LOCALMAN_SSH_PW\"\n")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -227,8 +268,9 @@ pub(super) fn sq(s: &str) -> String {
 }
 
 pub(super) fn ssh_command(t: &DeployTarget) -> Result<Command, String> {
+    validate(t)?;
     let mut c = Command::new("ssh");
-    c.args(ssh_opts(t)).arg(dest(t));
+    c.args(ssh_opts(t)).arg("--").arg(dest(t));
     apply_auth(&mut c, t)?;
     Ok(c)
 }
@@ -287,9 +329,15 @@ fn remote_db_cmd(engine: DbEngine, t: &DeployTarget, program: &str) -> Command {
 }
 
 /// SSH 경유: 서버 안에서 DB 프로그램을 돌릴 셸 명령. 비밀번호는 표준입력 첫 줄로 받는다.
-fn remote_db_shell(engine: DbEngine, t: &DeployTarget, program: &str, args: &[&str]) -> String {
+fn remote_db_shell(engine: DbEngine, t: &DeployTarget, program: &str, args: &[&str]) -> Result<String, String> {
+    if !matches!(program, "mysql" | "mysqldump" | "psql" | "pg_dump") {
+        return Err(format!("unsupported remote DB program: {program}"));
+    }
+    if t.db_password.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err("db_password must not contain newline or NUL characters".into());
+    }
     let rest = args.iter().map(|a| sq(a)).collect::<Vec<_>>().join(" ");
-    match engine {
+    Ok(match engine {
         DbEngine::MariaDb => format!(
             "IFS= read -r LM_PW; MYSQL_PWD=\"$LM_PW\" exec {program} -h {} -P {} -u {} {rest}",
             sq(t.db_host_or_local()),
@@ -302,7 +350,7 @@ fn remote_db_shell(engine: DbEngine, t: &DeployTarget, program: &str, args: &[&s
             t.db_port,
             sq(t.db_user.trim()),
         ),
-    }
+    })
 }
 
 /// DB 프로그램을 돌린다 (직접 접속 또는 SSH 경유). stdin 이 있으면 그 파일을 넣는다. 표준출력은 out 파일로.
@@ -315,9 +363,12 @@ fn run_db(
     out: Option<&Path>,
 ) -> Result<String, String> {
     use std::io::Write;
+    if t.db_password.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err("db_password must not contain newline or NUL characters".into());
+    }
     let mut c = if t.db_via_ssh {
         let mut c = ssh_command(t)?;
-        c.arg(remote_db_shell(engine, t, program, args));
+        c.arg(remote_db_shell(engine, t, program, args)?);
         c
     } else {
         let mut c = remote_db_cmd(engine, t, program);
@@ -360,19 +411,20 @@ fn run_db(
 /// 서버 DB 에 SQL 을 돌린다 (직접 또는 SSH 경유). 결과는 -N -B 형식.
 pub(super) fn remote_sql(t: &DeployTarget, sql: &str) -> Result<String, String> {
     check_db(t)?;
-    run_db(DbEngine::MariaDb, t, "mysql", &["-N", "-B", "--default-character-set=utf8mb4", "-e", sql, t.db_name.trim()], None, None)
+    let db = validate_db_name(t.db_name.trim())?;
+    run_db(DbEngine::MariaDb, t, "mysql", &["-N", "-B", "--default-character-set=utf8mb4", "-e", sql, "--", db], None, None)
 }
 
 /// 원격 DB 를 파일로 덤프한다
 pub(super) fn remote_dump_to(engine: DbEngine, t: &DeployTarget, path: &Path) -> Result<(), String> {
-    let db = t.db_name.trim();
+    let db = validate_db_name(t.db_name.trim())?;
     match engine {
         DbEngine::MariaDb => {
             // --no-tablespaces: 호스팅 계정엔 PROCESS 권한이 없어 이 옵션이 없으면 MySQL 8 에서 실패한다
-            let args = ["--single-transaction", "--default-character-set=utf8mb4", "--no-tablespaces", db];
+            let args = ["--single-transaction", "--default-character-set=utf8mb4", "--no-tablespaces", "--", db];
             match run_db(engine, t, "mysqldump", &args, None, Some(path)) {
                 Err(e) if e.contains("no-tablespaces") => {
-                    run_db(engine, t, "mysqldump", &["--single-transaction", "--default-character-set=utf8mb4", db], None, Some(path))
+                    run_db(engine, t, "mysqldump", &["--single-transaction", "--default-character-set=utf8mb4", "--", db], None, Some(path))
                 }
                 r => r,
             }
@@ -384,9 +436,9 @@ pub(super) fn remote_dump_to(engine: DbEngine, t: &DeployTarget, path: &Path) ->
 
 /// 파일을 원격 DB 에 넣는다
 fn remote_import_from(engine: DbEngine, t: &DeployTarget, path: &Path) -> Result<(), String> {
-    let db = t.db_name.trim();
+    let db = validate_db_name(t.db_name.trim())?;
     match engine {
-        DbEngine::MariaDb => run_db(engine, t, "mysql", &["--default-character-set=utf8mb4", db], Some(path), None),
+        DbEngine::MariaDb => run_db(engine, t, "mysql", &["--default-character-set=utf8mb4", "--", db], Some(path), None),
         DbEngine::PostgreSql => run_db(engine, t, "psql", &["-v", "ON_ERROR_STOP=1", "-d", db], Some(path), None),
     }
     .map(|_| ())
@@ -426,10 +478,14 @@ pub(super) fn probe_shell(t: &DeployTarget) -> Result<Option<ShellInfo>, String>
     }))
 }
 
-/// DB 설정이 말이 되는지 — localhost 는 SSH 경유일 때만 서버의 DB 다
+/// DB 설정이 말이 되는지 - localhost 는 SSH 경유일 때만 서버의 DB 다
 pub(super) fn check_db(t: &DeployTarget) -> Result<(), String> {
     if !t.has_db() {
         return Err(tr("원격 DB 정보(호스트·사용자·DB 이름)를 입력하세요.").into());
+    }
+    validate_db_name(t.db_name.trim())?;
+    if t.db_password.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err("db_password must not contain newline or NUL characters".into());
     }
     let h = t.db_host.trim();
     if !t.db_via_ssh && (h.is_empty() || h == "localhost" || h == "127.0.0.1") {
@@ -484,7 +540,7 @@ pub fn test_connection(p: &VhostProject, t: &DeployTarget) -> (Vec<String>, Opti
             Ok(()) => {
                 let engine = local_db(p).map(|d| d.engine).unwrap_or(DbEngine::MariaDb);
                 let r = match engine {
-                    DbEngine::MariaDb => run_db(engine, t, "mysql", &["-e", "SELECT 1", t.db_name.trim()], None, None),
+                    DbEngine::MariaDb => run_db(engine, t, "mysql", &["-e", "SELECT 1", "--", t.db_name.trim()], None, None),
                     DbEngine::PostgreSql => run_db(engine, t, "psql", &["-d", t.db_name.trim(), "-c", "SELECT 1"], None, None),
                 };
                 match r {
@@ -502,10 +558,15 @@ pub fn test_connection(p: &VhostProject, t: &DeployTarget) -> (Vec<String>, Opti
     (log, found)
 }
 
-/// rsync -e 에 넘길 ssh 명령
+/// rsync -e 에 넘길 ssh 명령 (POSIX single-quote 이스케이프 적용)
 pub(super) fn rsync_ssh(t: &DeployTarget) -> String {
+    let safe_unquoted = |a: &str| {
+        !a.is_empty()
+            && a.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'=' | b',' | b'@' | b'+' | b'-'))
+    };
     std::iter::once("ssh".to_string())
-        .chain(ssh_opts(t).into_iter().map(|a| if a.contains(' ') { format!("'{a}'") } else { a }))
+        .chain(ssh_opts(t).into_iter().map(|a| if safe_unquoted(&a) { a } else { sq(&a) }))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -554,8 +615,8 @@ fn rsync(p: &VhostProject, t: &DeployTarget, dry_run: bool) -> Result<Vec<String
         return Err(trf("프로젝트 폴더가 없습니다: {0}", &[&p.path]));
     }
     if !dry_run {
-        // 처음 올릴 때 웹 경로가 없으면 만든다
-        ssh(t, &format!("mkdir -p {}", t.remote_path))?;
+        // 처음 올릴 때 웹 경로가 없으면 만든다 (POSIX single-quote 이스케이프 적용)
+        ssh(t, &format!("mkdir -p -- {}", sq(&t.remote_path)))?;
     }
     let mut c = Command::new("rsync");
     apply_auth(&mut c, t)?;
@@ -591,6 +652,7 @@ fn send(p: &VhostProject, t: &DeployTarget, dry_run: bool, progress: &super::Pro
         Ok(Some(info)) if info.rsync => {
             let mut t = t.clone();
             if let Some(r) = info.root {
+                validate_remote_path(&r)?;
                 t.remote_path = r;
             }
             progress(tr("rsync로 올리는 중… (바뀐 파일만)").to_string(), None);
@@ -623,8 +685,11 @@ pub fn upload_files(p: &VhostProject, t: &DeployTarget, progress: &super::Progre
 
 /// 로컬 DB 를 원격 DB 에 넣는다. 넣기 전에 원격 DB 를 이 PC 에 백업한다.
 pub fn push_database(p: &VhostProject, t: &DeployTarget) -> Result<Vec<String>, String> {
+    valid_project_id(&p.id)?;
     check_db(t)?;
+    let remote_db = validate_db_name(t.db_name.trim())?;
     let local = local_db(p).ok_or(tr("이 사이트에 연결된 로컬 DB가 없습니다. 수정에서 DB를 지정하세요."))?;
+    validate_db_name(&local.name)?;
     let creds = load_db_connections()
         .into_iter()
         .find(|c| c.engine == local.engine)
@@ -632,33 +697,42 @@ pub fn push_database(p: &VhostProject, t: &DeployTarget) -> Result<Vec<String>, 
     let mut log = Vec::new();
     let stamp = now();
     let dir = data_dir().join("deploy-backups");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    super::ensure_private_dir(&dir)?;
 
-    // 1) 원격 DB 백업 — 되돌릴 수 있게
-    let backup = dir.join(format!("{}-{}-{stamp}.sql", p.id, t.db_name.trim()));
+    // 1) 원격 DB 백업 - 되돌릴 수 있게
+    let backup = dir.join(format!("{}-{remote_db}-{stamp}.sql", p.id));
     if let Err(e) = remote_dump_to(local.engine, t, &backup) {
         let _ = fs::remove_file(&backup);
         return Err(trf("원격 DB를 백업하지 못해 중단했습니다 (덮어쓰지 않음): {0}", &[&e]));
     }
     log.push(format!("✓ {}", trf("원격 DB 백업: {0}", &[&backup.display()])));
 
-    // 2) 로컬 DB 덤프 — 같은 이름의 표를 지우고 다시 만드는 형태로
-    let local_dump = std::env::temp_dir().join(format!("localman-deploy-{}-{stamp}.sql", p.id));
+    // 2) 로컬 DB 덤프 - 사용자 전용 0700 임시 폴더에 0600 파일로 저장
+    let (local_dump, mut local_dump_file) = super::create_private_temp_file(&format!("deploy-{}", p.id), ".sql")?;
     let ld = match local.engine {
         DbEngine::MariaDb => Command::new("mysqldump")
             .env("MYSQL_PWD", &creds.password)
-            .args(["-u", &creds.user, "--single-transaction", "--add-drop-table", &local.name])
+            .args(["-u", &creds.user, "--single-transaction", "--add-drop-table", "--", &local.name])
             .output(),
         DbEngine::PostgreSql => Command::new("pg_dump")
             .env("PGPASSWORD", &creds.password)
             .args(["-h", "127.0.0.1", "-U", &creds.user, "--clean", "--if-exists", "--no-owner", "--no-privileges", "-d", &local.name])
             .output(),
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| {
+        let _ = fs::remove_file(&local_dump);
+        e.to_string()
+    })?;
     if !ld.status.success() {
+        let _ = fs::remove_file(&local_dump);
         return Err(trf("로컬 DB 덤프 실패: {0}", &[&String::from_utf8_lossy(&ld.stderr).trim()]));
     }
-    fs::write(&local_dump, &ld.stdout).map_err(|e| e.to_string())?;
+    use std::io::Write;
+    local_dump_file.write_all(&ld.stdout).map_err(|e| {
+        let _ = fs::remove_file(&local_dump);
+        e.to_string()
+    })?;
+    drop(local_dump_file);
 
     // 3) 원격에 넣기
     let res = remote_import_from(local.engine, t, &local_dump);
@@ -766,6 +840,40 @@ mod tests {
         assert_eq!(changed_files(gnu), vec!["index.php", "src/a.php"]);
         let open = "Transfer starting: 2 files\nx.txt\n\nsent 110 bytes  received 26 bytes\ntotal size is 2  speedup is 0.01\n";
         assert_eq!(changed_files(open), vec!["x.txt"]);
+    }
+
+    #[test]
+    fn rejects_ssh_option_injection_newline_db_password_and_bad_db_names() {
+        let mut t = target();
+        t.ssh_user = "-oProxyCommand=id".into();
+        assert!(validate(&t).is_err());
+
+        let mut t = target();
+        t.ssh_host = "-oProxyCommand=id".into();
+        assert!(validate(&t).is_err());
+
+        let mut t = target();
+        t.db_password = "pw\nDROP TABLE x;".into();
+        assert!(validate(&t).is_err());
+        assert!(remote_db_shell(DbEngine::MariaDb, &t, "mysql", &[]).is_err());
+
+        let mut t = target();
+        t.db_name = "../../evil".into();
+        assert!(validate(&t).is_err());
+
+        let mut t = target();
+        t.ssh_key = "/tmp/a'b".into();
+        assert!(validate(&t).is_err());
+        // rsync_ssh itself still POSIX-quotes quotes defensively
+        let quoted = rsync_ssh(&t);
+        assert!(quoted.contains("'/tmp/a'\\''b'"), "got {quoted}");
+
+        // ssh_command includes -- before destination
+        let ok_t = target();
+        let cmd = ssh_command(&ok_t).unwrap();
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
+        let sep = args.iter().position(|a| a == "--").expect("missing -- in ssh_command");
+        assert_eq!(args[sep + 1], "deploy@example.com");
     }
 }
 

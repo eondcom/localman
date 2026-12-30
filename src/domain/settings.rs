@@ -56,6 +56,15 @@ pub struct Settings {
     /// https 포트. 비워 두면(0) 443. 다른 프로그램(Tailscale 등)이 443 을 쥐고 있으면 8443 처럼 바꾼다
     #[serde(default)]
     pub https_port: u16,
+    /// MCP/HTTP API에서 예약 작업(set_job, run_job) 등록/실행 허용 여부 (기본 false, 명시적 opt-in)
+    #[serde(default)]
+    pub mcp_allow_jobs: bool,
+    /// MCP/HTTP API에서 eondctl 운영 배포(full, backend, frontend, quick) 허용 여부 (기본 false, 명시적 opt-in)
+    #[serde(default)]
+    pub mcp_allow_deploy: bool,
+    /// MCP add_project 및 LAN 수신을 허용할 개발 작업 루트 목록 (비우면 ~/dev, ~/Projects, ~/workspace, ~/Sites, ~/localman-received)
+    #[serde(default)]
+    pub allowed_project_roots: Vec<String>,
 }
 
 fn default_ui_scale() -> u8 {
@@ -89,5 +98,5 @@ pub fn load_settings() -> Settings {
 
 pub fn save_settings(s: &Settings) -> Result<(), String> {
     let data = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
-    super::write_atomic(&settings_path(), data.as_bytes())
+    super::write_atomic_private(&settings_path(), data.as_bytes())
 }

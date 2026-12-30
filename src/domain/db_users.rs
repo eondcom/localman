@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
+use super::database::{mariadb_literal, validate_db_host, validate_db_name, validate_db_user};
 use super::project::{VhostProject, list_projects};
 use crate::i18n::{tr, trf};
 
@@ -70,11 +71,126 @@ fn run_sql(mut cmd: Command, sql: &str) -> Result<String, String> {
     }
 }
 
-/// 이 PC 의 MariaDB·MySQL 에 관리자로 접속하는 명령
+/// 이 PC 의 MariaDB/MySQL 에 관리자로 접속하는 명령
 fn local_mysql(admin: &str, admin_pw: &str) -> Command {
     let mut c = Command::new("mysql");
-    c.arg(format!("-u{admin}")).env("MYSQL_PWD", admin_pw);
+    c.args(["-u", admin]).env("MYSQL_PWD", admin_pw);
     c
+}
+
+/// 백업 묶음(db_users.json)의 GRANT 문장이 로컬 일반 DB 범위(`db`.*)의 안전한 단일 GRANT인지 엄격히 검증한다.
+/// 전역(*.*), 시스템 DB, FILE/SUPER 등 전역 관리 권한, WITH GRANT OPTION, 원격 호스트('%'), 주석/세미콜론을 모두 차단한다.
+pub(crate) fn validate_grant_statement(grant: &str, expected_user: &str, expected_host: &str) -> Result<(), String> {
+    if !matches!(expected_host, "localhost" | "127.0.0.1") {
+        return Err(format!("disallowed remote host in imported GRANT: {expected_host}"));
+    }
+    let g = grant.trim();
+    if g.is_empty() || g.len() > 2048 {
+        return Err("invalid GRANT statement length".into());
+    }
+    if g.chars().any(|c| matches!(c, ';' | '\0' | '\r' | '\n'))
+        || g.contains("--")
+        || g.contains("/*")
+        || g.contains("*/")
+        || g.contains('#')
+    {
+        return Err("GRANT statement contains forbidden syntax".into());
+    }
+    let Some(rest) = g.strip_prefix("GRANT ") else {
+        return Err("statement must start with GRANT".into());
+    };
+    let Some((privs_and_obj, to_part)) = rest.split_once(" TO ") else {
+        return Err("GRANT statement missing TO clause".into());
+    };
+    if to_part.contains(" TO ") {
+        return Err("GRANT statement contains multiple TO clauses".into());
+    }
+    let Some((privs, obj)) = privs_and_obj.split_once(" ON ") else {
+        return Err("GRANT statement missing ON clause".into());
+    };
+
+    // DB 범위 권한만 허용 (FILE, SUPER, SHUTDOWN, RELOAD, PROCESS, CREATE USER, REPLICATION 등 전역 권한 제외)
+    const ALLOWED_DB_PRIVS: &[&str] = &[
+        "ALL",
+        "ALL PRIVILEGES",
+        "ALTER",
+        "ALTER ROUTINE",
+        "CREATE",
+        "CREATE ROUTINE",
+        "CREATE TEMPORARY TABLES",
+        "CREATE VIEW",
+        "DELETE",
+        "DELETE HISTORY",
+        "DROP",
+        "EVENT",
+        "EXECUTE",
+        "INDEX",
+        "INSERT",
+        "LOCK TABLES",
+        "REFERENCES",
+        "SELECT",
+        "SHOW VIEW",
+        "TRIGGER",
+        "UPDATE",
+    ];
+    let priv_list: Vec<&str> = privs.split(',').map(str::trim).collect();
+    if priv_list.is_empty() || priv_list.iter().any(|p| !ALLOWED_DB_PRIVS.contains(&p.to_ascii_uppercase().as_str())) {
+        return Err(format!("disallowed privilege in GRANT: {privs}"));
+    }
+
+    // 대상은 반드시 일반 DB의 `db`.* 만 허용 (*.*, 시스템 DB, 비이스케이프 _/% 와일드카드 거부)
+    let obj = obj.trim();
+    let Some(db_part) = obj.strip_suffix(".*") else {
+        return Err(format!("GRANT object must target `db`.* only: {obj}"));
+    };
+    let db_raw = db_part
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .unwrap_or(db_part);
+    // MySQL/MariaDB GRANT DB 패턴에서는 이스케이프되지 않은 '_'와 '%'가 와일드카드로 동작해
+    // `my_ql`.* 또는 `_____`.* 가 mysql.* 시스템 DB와 매칭될 수 있다.
+    // 따라서 '%'는 무조건 거부하고, '_'는 반드시 '\_' 형태로 이스케이프된 경우만 허용한다.
+    let mut db_unescaped = String::with_capacity(db_raw.len());
+    let mut chars = db_raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' => return Err(format!("wildcard '%' not allowed in GRANT database pattern: {db_raw}")),
+            '_' => return Err(format!("unescaped wildcard '_' not allowed in GRANT database pattern: {db_raw}")),
+            '\\' => match chars.next() {
+                Some('_') => db_unescaped.push('_'),
+                _ => return Err(format!("unsupported escape sequence in GRANT database pattern: {db_raw}")),
+            },
+            other => db_unescaped.push(other),
+        }
+    }
+    validate_db_name(&db_unescaped)?;
+    if matches!(
+        db_unescaped.to_ascii_lowercase().as_str(),
+        "mysql" | "sys" | "information_schema" | "performance_schema"
+    ) {
+        return Err(format!("refusing GRANT on system database: {db_unescaped}"));
+    }
+
+    // Target grantee must match expected user@host exactly with zero trailing clauses (no WITH GRANT OPTION)
+    let single_acc = account(expected_user, expected_host);
+    let backtick_acc = format!("`{expected_user}`@`{expected_host}`");
+    let after_grantee = to_part
+        .trim()
+        .strip_prefix(&single_acc)
+        .or_else(|| to_part.trim().strip_prefix(&backtick_acc))
+        .ok_or_else(|| "GRANT grantee does not match target user@host".to_string())?
+        .trim();
+
+    if !after_grantee.is_empty() {
+        return Err(format!("trailing clauses (including WITH GRANT OPTION) are not allowed in GRANT: {after_grantee}"));
+    }
+    Ok(())
+}
+
+/// mysql_native_password 해시 형식(* + 40자리 16진수) 검증.
+fn valid_native_hash(auth: &str) -> bool {
+    auth.is_empty()
+        || (auth.len() == 41 && auth.starts_with('*') && auth[1..].bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// 사용자와 권한을 읽는다. `mysql` 은 접속 옵션이 붙은 mysql 클라이언트 명령을 만든다.
@@ -142,11 +258,26 @@ pub fn apply_users(users: &[MigratedUser], admin: &str, admin_pw: &str) -> Vec<S
     };
     for u in users {
         let who = format!("{}@{}", u.user, u.host);
+        if is_system_user(&u.user) {
+            continue;
+        }
+        if let Err(e) = validate_db_user(&u.user).and_then(|_| validate_db_host(&u.host)) {
+            log.push(format!("✗ DB user {who}: {e}"));
+            continue;
+        }
+        if !matches!(u.host.as_str(), "localhost" | "127.0.0.1") {
+            log.push(format!("✗ DB user {who}: remote host '{}' is blocked for imported users", u.host));
+            continue;
+        }
         let exists = existing.iter().any(|(eu, eh)| *eu == u.user && *eh == u.host);
         if !exists {
             let create = if u.auth.is_empty() {
                 format!("CREATE USER {};", account(&u.user, &u.host))
             } else if u.plugin == "mysql_native_password" {
+                if !valid_native_hash(&u.auth) {
+                    log.push(format!("✗ DB user {who}: invalid mysql_native_password hash format"));
+                    continue;
+                }
                 format!(
                     "CREATE USER {} IDENTIFIED WITH mysql_native_password AS '{}';",
                     account(&u.user, &u.host),
@@ -168,6 +299,10 @@ pub fn apply_users(users: &[MigratedUser], admin: &str, admin_pw: &str) -> Vec<S
         for g in &u.grants {
             // 접속만 허용하는 USAGE 와 프록시 권한은 옮길 필요가 없다
             if g.starts_with("GRANT USAGE ON *.*") || g.starts_with("GRANT PROXY") {
+                continue;
+            }
+            if let Err(e) = validate_grant_statement(g, &u.user, &u.host) {
+                failed.push(e);
                 continue;
             }
             if let Err(e) = run_sql(local_mysql(admin, admin_pw), &format!("{g};")) {
@@ -345,6 +480,17 @@ fn ensure_one(p: &VhostProject, admin: &str, admin_pw: &str, existing: &mut Vec<
         log.push(format!("· {}", trf("{0}: {1} 계정을 써서 건너뜀", &[site, &a.user])));
         return log;
     }
+    if let Err(e) = validate_db_user(&a.user).and_then(|_| validate_db_name(&a.database)) {
+        log.push(format!("✗ {site}: {e}"));
+        return log;
+    }
+    let escaped_pass = match mariadb_literal(&a.pass) {
+        Ok(p) => p,
+        Err(e) => {
+            log.push(format!("✗ {site}: {e}"));
+            return log;
+        }
+    };
     // TCP(127.0.0.1)로 붙는 사이트는 'user'@'127.0.0.1' 로 들어온다
     let mut hosts = vec!["localhost"];
     if a.host.starts_with("127.0.0.1") {
@@ -355,14 +501,14 @@ fn ensure_one(p: &VhostProject, admin: &str, admin_pw: &str, existing: &mut Vec<
         let exists = existing.contains(&key);
         let who = format!("{}@{host}", a.user);
         if !exists {
-            let create = format!("CREATE USER {} IDENTIFIED BY '{}';", account(&a.user, host), sql_str(&a.pass));
+            let create = format!("CREATE USER {} IDENTIFIED BY '{escaped_pass}';", account(&a.user, host));
             if let Err(e) = run_sql(local_mysql(admin, admin_pw), &create) {
                 log.push(format!("✗ {}", trf("{0}: 사용자 {1} 만들기 실패: {2}", &[site, &who, &e])));
                 continue;
             }
             existing.push(key);
         }
-        let grant = format!("GRANT ALL PRIVILEGES ON `{}`.* TO {};", a.database.replace('`', ""), account(&a.user, host));
+        let grant = format!("GRANT ALL PRIVILEGES ON `{}`.* TO {};", a.database, account(&a.user, host));
         if let Err(e) = run_sql(local_mysql(admin, admin_pw), &grant) {
             log.push(format!("✗ {}", trf("{0}: {1} 권한 주기 실패: {2}", &[site, &who, &e])));
             continue;
@@ -417,6 +563,32 @@ mod tests {
     fn quotes_accounts() {
         assert_eq!(account("a'b", "localhost"), "'a\\'b'@'localhost'");
         assert!(is_system_user("mysql.sys") && is_system_user("root") && !is_system_user("eond"));
+    }
+
+    #[test]
+    fn validates_grant_statements_and_blocks_sqli() {
+        assert!(validate_grant_statement("GRANT ALL PRIVILEGES ON `mydb`.* TO 'app'@'localhost'", "app", "localhost").is_ok());
+        assert!(validate_grant_statement("GRANT SELECT, INSERT, UPDATE ON `my\\_db`.* TO `app`@`127.0.0.1`", "app", "127.0.0.1").is_ok());
+
+        for bad in [
+            "GRANT ALL PRIVILEGES ON `mydb`.* TO 'app'@'localhost'; DROP DATABASE prod",
+            "DROP DATABASE prod",
+            "GRANT ALL PRIVILEGES ON *.* TO 'app'@'localhost'",
+            "GRANT SUPER, FILE ON `mydb`.* TO 'app'@'localhost'",
+            "GRANT ALL PRIVILEGES ON `mysql`.* TO 'app'@'localhost'",
+            "GRANT ALL PRIVILEGES ON `my_ql`.* TO 'app'@'localhost'",
+            "GRANT ALL PRIVILEGES ON `_____`.* TO 'app'@'localhost'",
+            "GRANT ALL PRIVILEGES ON `my%`.* TO 'app'@'localhost'",
+            "GRANT ALL PRIVILEGES ON `mydb`.* TO 'app'@'localhost' WITH GRANT OPTION",
+            "GRANT ALL PRIVILEGES ON `mydb`.* TO 'other'@'localhost'",
+            "GRANT ALL PRIVILEGES ON `mydb`.* TO 'app'@'localhost' -- comment",
+            "GRANT ALL PRIVILEGES ON `mydb`.* TO 'app'@'localhost'\nDROP TABLE x",
+            "GRANT ALL PRIVILEGES ON `mydb`.* TO 'app'@'localhost' IDENTIFIED BY 'pwn'",
+            "GRANT UNKNOWN_PRIV ON `mydb`.* TO 'app'@'localhost'",
+        ] {
+            assert!(validate_grant_statement(bad, "app", "localhost").is_err(), "grant should be rejected: {bad}");
+        }
+        assert!(validate_grant_statement("GRANT ALL PRIVILEGES ON `mydb`.* TO 'app'@'%'", "app", "%").is_err());
     }
 }
 

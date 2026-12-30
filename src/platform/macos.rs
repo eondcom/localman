@@ -64,6 +64,8 @@ fn formula_for(service: &str) -> Option<String> {
     }
 }
 
+pub(crate) const PRIVILEGED_HELPER: &str = "/Library/PrivilegedHelperTools/com.eond.localman-helper";
+
 fn apachectl() -> String {
     format!("{}/bin/apachectl", brew_prefix())
 }
@@ -216,8 +218,8 @@ pub fn toggle_service(name: &str, start: bool) -> Result<(), String> {
             ensure_httpd_base()?;
             crate::domain::apache::sync_vhosts();
         }
-        // 80포트를 열려면 root여야 한다. scripts/macos/install-sudoers.sh 가 이 명령만 허용한다.
-        Command::new("sudo").args(["-n", &apachectl(), action]).output()
+        // macOS 10.14+에서는 사용자 권한으로도 80/443 포트를 열 수 있어 root 없이 실행한다.
+        Command::new(apachectl()).arg(action).output()
     } else {
         brew().args(["services", action, &formula]).output()
     }
@@ -253,6 +255,28 @@ fn apache_log_dir() -> String {
 /// 프로젝트별 에러 로그 경로. vhost의 `ErrorLog ${APACHE_LOG_DIR}/{id}.error.log`와 일치한다.
 pub fn error_log_path(id: &str) -> String {
     format!("{}/{id}.error.log", apache_log_dir())
+}
+
+/// 경로가 허용된 Apache 에러 로그 디렉토리 내부의 `{id}.error.log` 정규 파일이면 `id`를 돌려준다.
+pub(crate) fn apache_error_log_id(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    if fs::symlink_metadata(p).ok().is_some_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let fname = p.file_name()?.to_str()?;
+    let id = fname.strip_suffix(".error.log")?;
+    if !super::is_valid_site_id(id) {
+        return None;
+    }
+    let parent = p.parent()?;
+    let expected = PathBuf::from(apache_log_dir());
+    let parent_real = fs::canonicalize(parent).ok()?;
+    let expected_real = fs::canonicalize(&expected).ok()?;
+    if parent_real == expected_real {
+        Some(id.to_string())
+    } else {
+        None
+    }
 }
 
 const BLOCK_BEGIN: &str = "# >>> localman (자동 생성 — 이 블록은 수정하지 마세요)";
@@ -357,7 +381,7 @@ fn reload_httpd() {
     if !httpd_running() {
         return;
     }
-    let r = Command::new("sudo").args(["-n", &apachectl(), "graceful"]).output();
+    let r = Command::new(apachectl()).arg("graceful").output();
     if let Ok(o) = r {
         if !o.status.success() {
             eprintln!("[localman] httpd reload 실패: {}", String::from_utf8_lossy(&o.stderr));
@@ -375,7 +399,11 @@ pub fn ensure_ssl_module() -> Result<(), String> {
     ensure_httpd_base()
 }
 
-pub fn write_site(id: &str, conf: &str) -> Result<(), String> {
+pub fn write_site(p: &crate::domain::project::VhostProject, conf: &str, _https_port: u16) -> Result<(), String> {
+    let id = p.id.as_str();
+    if !super::is_valid_site_id(id) {
+        return Err(format!("invalid site id: {id}"));
+    }
     ensure_httpd_base()?;
     let path = sites_dir().join(format!("{id}.conf"));
     eprintln!("[localman] vhost 파일 작성: {}", path.display());
@@ -397,6 +425,9 @@ pub fn write_site(id: &str, conf: &str) -> Result<(), String> {
 }
 
 pub fn remove_site(id: &str) -> Result<(), String> {
+    if !super::is_valid_site_id(id) {
+        return Err(format!("invalid site id: {id}"));
+    }
     let path = sites_dir().join(format!("{id}.conf"));
     if path.exists() {
         fs::remove_file(&path).map_err(|e| e.to_string())?;
@@ -611,9 +642,21 @@ pub fn system_language() -> String {
         .unwrap_or_default()
 }
 
-/// 기본 브라우저로 URL을 연다.
+/// 기본 브라우저로 http/https URL만 연다.
 pub fn open_url(url: &str) {
-    let _ = Command::new("open").arg(url).spawn();
+    if !super::is_allowed_http_url(url) {
+        eprintln!("[localman] 차단된 URL 스킴: {url}");
+        return;
+    }
+    let _ = Command::new("open").args(["-u", url]).spawn();
+}
+
+/// 존재하는 로컬 파일 또는 폴더를 기본 앱/Finder로 연다.
+pub fn open_local_path(path: &Path) {
+    let Ok(canon) = fs::canonicalize(path) else {
+        return;
+    };
+    let _ = Command::new("open").arg(canon).spawn();
 }
 
 /// 중복 실행 방지: 잠금 파일에 flock. 프로세스가 끝나면 커널이 자동으로 푼다.

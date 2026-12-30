@@ -20,7 +20,7 @@ use crate::domain::usage::{SiteUsage, detect_db, site_usage};
 use crate::domain::jobs::{Job, list_jobs, run_job, set_job};
 use crate::domain::server::server_log_path;
 use std::collections::HashMap;
-use crate::platform::open_url;
+use crate::platform::{open_local_path, open_url};
 use crate::domain::{
     VhostProject, ProjectType, ServerStatus,
     list_projects, add_project, update_project, remove_project,
@@ -805,7 +805,7 @@ impl ProjectsState {
                 Task::none()
             }
             ProjectsMessage::OpenRunLog(path) => {
-                open_url(&path.to_string_lossy());
+                open_local_path(&path);
                 Task::none()
             }
             ProjectsMessage::DeployProgress(s, r) => {
@@ -846,7 +846,7 @@ impl ProjectsState {
             }
             ProjectsMessage::OpenFolder(path) => {
                 if std::path::Path::new(&path).is_dir() {
-                    open_url(&path);
+                    open_local_path(std::path::Path::new(&path));
                 } else {
                     self.toasts.push(Err(trf("폴더가 없습니다: {0}", &[&path])));
                 }

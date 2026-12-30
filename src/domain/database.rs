@@ -67,8 +67,89 @@ pub fn save_db_connection(engine: DbEngine, user: &str, password: &str) -> Resul
         list.truncate(12);
     }
     let data = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
-    super::write_atomic(&credentials_path(), data.as_bytes())?;
+    super::write_atomic_private(&credentials_path(), data.as_bytes())?;
     Ok(list)
+}
+
+/// DB 이름 검증: 영문/숫자/밑줄로 시작하고 영문/숫자/밑줄/하이픈만 허용 (1..=64자).
+/// 선두 `-`를 원천 차단해 SQL 및 CLI 옵션 인젝션을 모두 방지한다.
+pub fn validate_db_name(name: &str) -> Result<&str, String> {
+    if name.is_empty() || name.len() > 64 {
+        return Err(format!("invalid database name: {name}"));
+    }
+    let bytes = name.as_bytes();
+    if !(bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_') {
+        return Err(format!("invalid database name (must start with letter, digit, or _): {name}"));
+    }
+    if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-') {
+        return Err(format!("invalid database name (only ASCII letters, digits, _, - allowed): {name}"));
+    }
+    Ok(name)
+}
+
+/// DB 사용자 이름 검증 (1..=64자, 선두 `-` 금지, 영문/숫자/`_`/`-`/`.`만 허용).
+pub fn validate_db_user(user: &str) -> Result<&str, String> {
+    if user.is_empty() || user.len() > 64 {
+        return Err(format!("invalid database user: {user}"));
+    }
+    let bytes = user.as_bytes();
+    if bytes[0] == b'-' {
+        return Err(format!("invalid database user (leading '-' not allowed): {user}"));
+    }
+    if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.')) {
+        return Err(format!("invalid database user: {user}"));
+    }
+    Ok(user)
+}
+
+/// DB 호스트 검증 (`localhost`, `127.0.0.1`, `%`, IP/호스트 패턴만 허용).
+pub fn validate_db_host(host: &str) -> Result<&str, String> {
+    if host.is_empty() || host.len() > 255 {
+        return Err(format!("invalid database host: {host}"));
+    }
+    if host.starts_with('-')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'%' | b'_' | b':'))
+    {
+        return Err(format!("invalid database host: {host}"));
+    }
+    Ok(host)
+}
+
+/// CMS 테이블 접두어 검증 (`^[A-Za-z0-9_]{1,32}$`).
+pub fn validate_table_prefix(prefix: &str) -> Result<&str, String> {
+    if prefix.is_empty() || prefix.len() > 32 {
+        return Err(format!("invalid table prefix: {prefix}"));
+    }
+    if !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(format!("invalid table prefix: {prefix}"));
+    }
+    Ok(prefix)
+}
+
+/// MariaDB/MySQL 문자열 리터럴 이스케이프 (`\` -> `\\`, `'` -> `\'`, 제어문자 거부).
+pub fn mariadb_literal(value: &str) -> Result<String, String> {
+    if value.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err("SQL string literal must not contain NUL or newline characters".into());
+    }
+    Ok(value.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// 검증된 MariaDB/MySQL 식별자를 백틱으로 감싼다.
+fn mariadb_ident(name: &str) -> Result<String, String> {
+    let valid = validate_db_name(name)?;
+    Ok(format!("`{}`", valid.replace('`', "``")))
+}
+
+/// MariaDB/MySQL CLI 명령 생성: 비밀번호는 절대 명령줄(`-p...`)에 넣지 않고 MYSQL_PWD 환경변수로 전달한다.
+pub(crate) fn mariadb_command(program: &str, user: &str, password: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(["-u", user]);
+    if !password.is_empty() {
+        cmd.env("MYSQL_PWD", password);
+    }
+    cmd
 }
 
 #[derive(Debug, Clone)]
@@ -85,10 +166,8 @@ pub fn list_databases(engine: DbEngine, user: &str, password: &str) -> Vec<DbInf
 }
 
 fn list_mariadb_databases(user: &str, password: &str) -> Vec<DbInfo> {
-    let output = Command::new("mysql")
+    let output = mariadb_command("mysql", user, password)
         .args([
-            &format!("-u{user}"),
-            &format!("-p{password}"),
             "-e",
             "SHOW DATABASES;",
             "--skip-column-names",
@@ -130,22 +209,23 @@ fn list_postgres_databases(user: &str, password: &str) -> Vec<DbInfo> {
 
 /// DB 가 디스크에서 차지하는 크기(바이트). 못 읽으면 None.
 pub fn database_size(engine: DbEngine, user: &str, password: &str, db_name: &str) -> Option<u64> {
+    let db_name = validate_db_name(db_name).ok()?;
     let out = match engine {
-        DbEngine::MariaDb => Command::new("mysql")
-            .args([
-                &format!("-u{user}"),
-                &format!("-p{password}"),
-                "--skip-column-names",
-                "-e",
-                &format!(
-                    "SELECT COALESCE(SUM(data_length + index_length), 0) FROM information_schema.tables WHERE table_schema = '{}';",
-                    db_name.replace('\'', "''")
-                ),
-            ])
-            .output()
-            .ok()?,
+        DbEngine::MariaDb => {
+            let escaped = mariadb_literal(db_name).ok()?;
+            mariadb_command("mysql", user, password)
+                .args([
+                    "--skip-column-names",
+                    "-e",
+                    &format!(
+                        "SELECT COALESCE(SUM(data_length + index_length), 0) FROM information_schema.tables WHERE table_schema = '{escaped}';"
+                    ),
+                ])
+                .output()
+                .ok()?
+        }
         DbEngine::PostgreSql => postgres_command(user, password, "postgres")
-            .args(["-At", "-c", &format!("SELECT pg_database_size('{}');", db_name.replace('\'', "''"))])
+            .args(["-At", "-c", &format!("SELECT pg_database_size('{}');", pg_literal(db_name))])
             .output()
             .ok()?,
     };
@@ -156,6 +236,7 @@ pub fn database_size(engine: DbEngine, user: &str, password: &str, db_name: &str
 }
 
 pub fn create_database(engine: DbEngine, user: &str, password: &str, db_name: &str) -> Result<(), String> {
+    validate_db_name(db_name)?;
     match engine {
         DbEngine::MariaDb => create_mariadb_database(user, password, db_name),
         DbEngine::PostgreSql => create_postgres_database(user, password, db_name),
@@ -163,12 +244,11 @@ pub fn create_database(engine: DbEngine, user: &str, password: &str, db_name: &s
 }
 
 fn create_mariadb_database(user: &str, password: &str, db_name: &str) -> Result<(), String> {
-    let output = Command::new("mysql")
+    let ident = mariadb_ident(db_name)?;
+    let output = mariadb_command("mysql", user, password)
         .args([
-            &format!("-u{user}"),
-            &format!("-p{password}"),
             "-e",
-            &format!("CREATE DATABASE `{db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"),
+            &format!("CREATE DATABASE {ident} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"),
         ])
         .output()
         .map_err(|e| e.to_string())?;
@@ -181,11 +261,13 @@ fn create_mariadb_database(user: &str, password: &str, db_name: &str) -> Result<
 }
 
 fn create_postgres_database(user: &str, password: &str, db_name: &str) -> Result<(), String> {
+    validate_db_name(db_name)?;
     let sql = format!("CREATE DATABASE {} ENCODING 'UTF8';", pg_ident(db_name));
     run_postgres_sql(user, password, "postgres", &sql)
 }
 
 pub fn drop_database(engine: DbEngine, user: &str, password: &str, db_name: &str) -> Result<(), String> {
+    validate_db_name(db_name)?;
     match engine {
         DbEngine::MariaDb => drop_mariadb_database(user, password, db_name),
         DbEngine::PostgreSql => drop_postgres_database(user, password, db_name),
@@ -193,6 +275,8 @@ pub fn drop_database(engine: DbEngine, user: &str, password: &str, db_name: &str
 }
 
 pub fn rename_database(engine: DbEngine, user: &str, password: &str, old_name: &str, new_name: &str) -> Result<(), String> {
+    validate_db_name(old_name)?;
+    validate_db_name(new_name)?;
     match engine {
         DbEngine::MariaDb => Err(tr("MariaDB/MySQL은 안전한 DB 이름 변경을 직접 지원하지 않습니다. 새 DB 생성 후 덤프/복원으로 이관하세요.").to_string()),
         DbEngine::PostgreSql => {
@@ -203,13 +287,9 @@ pub fn rename_database(engine: DbEngine, user: &str, password: &str, old_name: &
 }
 
 fn drop_mariadb_database(user: &str, password: &str, db_name: &str) -> Result<(), String> {
-    let output = Command::new("mysql")
-        .args([
-            &format!("-u{user}"),
-            &format!("-p{password}"),
-            "-e",
-            &format!("DROP DATABASE `{db_name}`;"),
-        ])
+    let ident = mariadb_ident(db_name)?;
+    let output = mariadb_command("mysql", user, password)
+        .args(["-e", &format!("DROP DATABASE {ident};")])
         .output()
         .map_err(|e| e.to_string())?;
 
@@ -221,11 +301,13 @@ fn drop_mariadb_database(user: &str, password: &str, db_name: &str) -> Result<()
 }
 
 fn drop_postgres_database(user: &str, password: &str, db_name: &str) -> Result<(), String> {
+    validate_db_name(db_name)?;
     let sql = format!("DROP DATABASE {};", pg_ident(db_name));
     run_postgres_sql(user, password, "postgres", &sql)
 }
 
 pub fn backup_database(engine: DbEngine, user: &str, password: &str, db_name: &str, output_path: &str) -> Result<(), String> {
+    validate_db_name(db_name)?;
     match engine {
         DbEngine::MariaDb => backup_mariadb_database(user, password, db_name, output_path),
         DbEngine::PostgreSql => backup_postgres_database(user, password, db_name, output_path),
@@ -233,13 +315,9 @@ pub fn backup_database(engine: DbEngine, user: &str, password: &str, db_name: &s
 }
 
 fn backup_mariadb_database(user: &str, password: &str, db_name: &str, output_path: &str) -> Result<(), String> {
-    let output = Command::new("mysqldump")
-        .args([
-            &format!("-u{user}"),
-            &format!("-p{password}"),
-            "--single-transaction",
-            db_name,
-        ])
+    validate_db_name(db_name)?;
+    let output = mariadb_command("mysqldump", user, password)
+        .args(["--single-transaction", "--", db_name])
         .output()
         .map_err(|e| e.to_string())?;
 
@@ -271,10 +349,8 @@ pub fn list_users(engine: DbEngine, user: &str, password: &str) -> Vec<DbUser> {
 }
 
 fn list_mariadb_users(user: &str, password: &str) -> Vec<DbUser> {
-    let output = Command::new("mysql")
+    let output = mariadb_command("mysql", user, password)
         .args([
-            &format!("-u{user}"),
-            &format!("-p{password}"),
             "-e",
             "SELECT User, Host FROM mysql.user WHERE User != '' ORDER BY User, Host;",
             "--skip-column-names",
@@ -321,44 +397,56 @@ fn list_postgres_users(user: &str, password: &str) -> Vec<DbUser> {
 }
 
 pub fn create_user(engine: DbEngine, admin: &str, admin_pw: &str, new_user: &str, new_pw: &str, host: &str) -> Result<(), String> {
+    validate_db_user(new_user)?;
+    if new_pw.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err("password must not contain NUL or newline characters".into());
+    }
     match engine {
-        DbEngine::MariaDb => create_mariadb_user(admin, admin_pw, new_user, new_pw, host),
+        DbEngine::MariaDb => {
+            validate_db_host(host)?;
+            create_mariadb_user(admin, admin_pw, new_user, new_pw, host)
+        }
         DbEngine::PostgreSql => create_postgres_user(admin, admin_pw, new_user, new_pw),
     }
 }
 
 fn create_mariadb_user(admin: &str, admin_pw: &str, new_user: &str, new_pw: &str, host: &str) -> Result<(), String> {
     let sql = format!(
-        "CREATE USER '{new_user}'@'{host}' IDENTIFIED BY '{new_pw}'; FLUSH PRIVILEGES;"
+        "CREATE USER '{}'@'{}' IDENTIFIED BY '{}'; FLUSH PRIVILEGES;",
+        mariadb_literal(validate_db_user(new_user)?)?,
+        mariadb_literal(validate_db_host(host)?)?,
+        mariadb_literal(new_pw)?,
     );
-    let output = Command::new("mysql")
-        .args([&format!("-u{admin}"), &format!("-p{admin_pw}"), "-e", &sql])
-        .output()
-        .map_err(|e| e.to_string())?;
-
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).to_string())
-    }
+    run_mariadb_sql(admin, admin_pw, &sql)
 }
 
 fn create_postgres_user(admin: &str, admin_pw: &str, new_user: &str, new_pw: &str) -> Result<(), String> {
+    validate_db_user(new_user)?;
     let sql = format!("CREATE USER {} WITH PASSWORD '{}';", pg_ident(new_user), pg_literal(new_pw));
     run_postgres_sql(admin, admin_pw, "postgres", &sql)
 }
 
 pub fn drop_user(engine: DbEngine, admin: &str, admin_pw: &str, target_user: &str, host: &str) -> Result<(), String> {
+    validate_db_user(target_user)?;
     match engine {
-        DbEngine::MariaDb => drop_mariadb_user(admin, admin_pw, target_user, host),
+        DbEngine::MariaDb => {
+            validate_db_host(host)?;
+            drop_mariadb_user(admin, admin_pw, target_user, host)
+        }
         DbEngine::PostgreSql => drop_postgres_user(admin, admin_pw, target_user),
     }
 }
 
 pub fn rename_user(engine: DbEngine, admin: &str, admin_pw: &str, target_user: &str, host: &str, new_user: &str) -> Result<(), String> {
+    validate_db_user(target_user)?;
+    validate_db_user(new_user)?;
     match engine {
         DbEngine::MariaDb => {
-            let sql = format!("RENAME USER '{}'@'{}' TO '{}'@'{}'; FLUSH PRIVILEGES;", target_user, host, new_user, host);
+            validate_db_host(host)?;
+            let u1 = mariadb_literal(target_user)?;
+            let u2 = mariadb_literal(new_user)?;
+            let h = mariadb_literal(host)?;
+            let sql = format!("RENAME USER '{u1}'@'{h}' TO '{u2}'@'{h}'; FLUSH PRIVILEGES;");
             run_mariadb_sql(admin, admin_pw, &sql)
         }
         DbEngine::PostgreSql => {
@@ -369,9 +457,19 @@ pub fn rename_user(engine: DbEngine, admin: &str, admin_pw: &str, target_user: &
 }
 
 pub fn change_user_password(engine: DbEngine, admin: &str, admin_pw: &str, target_user: &str, host: &str, new_pw: &str) -> Result<(), String> {
+    validate_db_user(target_user)?;
+    if new_pw.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err("password must not contain NUL or newline characters".into());
+    }
     match engine {
         DbEngine::MariaDb => {
-            let sql = format!("ALTER USER '{}'@'{}' IDENTIFIED BY '{}'; FLUSH PRIVILEGES;", target_user, host, new_pw.replace('\'', "''"));
+            validate_db_host(host)?;
+            let sql = format!(
+                "ALTER USER '{}'@'{}' IDENTIFIED BY '{}'; FLUSH PRIVILEGES;",
+                mariadb_literal(target_user)?,
+                mariadb_literal(host)?,
+                mariadb_literal(new_pw)?,
+            );
             run_mariadb_sql(admin, admin_pw, &sql)
         }
         DbEngine::PostgreSql => {
@@ -382,45 +480,40 @@ pub fn change_user_password(engine: DbEngine, admin: &str, admin_pw: &str, targe
 }
 
 fn drop_mariadb_user(admin: &str, admin_pw: &str, target_user: &str, host: &str) -> Result<(), String> {
-    let sql = format!("DROP USER '{target_user}'@'{host}'; FLUSH PRIVILEGES;");
-    let output = Command::new("mysql")
-        .args([&format!("-u{admin}"), &format!("-p{admin_pw}"), "-e", &sql])
-        .output()
-        .map_err(|e| e.to_string())?;
-
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).to_string())
-    }
+    let sql = format!(
+        "DROP USER '{}'@'{}'; FLUSH PRIVILEGES;",
+        mariadb_literal(validate_db_user(target_user)?)?,
+        mariadb_literal(validate_db_host(host)?)?,
+    );
+    run_mariadb_sql(admin, admin_pw, &sql)
 }
 
 fn drop_postgres_user(admin: &str, admin_pw: &str, target_user: &str) -> Result<(), String> {
+    validate_db_user(target_user)?;
     let sql = format!("DROP USER {};", pg_ident(target_user));
     run_postgres_sql(admin, admin_pw, "postgres", &sql)
 }
 
 pub fn grant_privileges(engine: DbEngine, admin: &str, admin_pw: &str, target_user: &str, host: &str, db_name: &str) -> Result<(), String> {
+    validate_db_user(target_user)?;
+    validate_db_name(db_name)?;
     match engine {
-        DbEngine::MariaDb => grant_mariadb_privileges(admin, admin_pw, target_user, host, db_name),
+        DbEngine::MariaDb => {
+            validate_db_host(host)?;
+            grant_mariadb_privileges(admin, admin_pw, target_user, host, db_name)
+        }
         DbEngine::PostgreSql => grant_postgres_privileges(admin, admin_pw, target_user, db_name),
     }
 }
 
 fn grant_mariadb_privileges(admin: &str, admin_pw: &str, target_user: &str, host: &str, db_name: &str) -> Result<(), String> {
     let sql = format!(
-        "GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{target_user}'@'{host}'; FLUSH PRIVILEGES;"
+        "GRANT ALL PRIVILEGES ON {}.* TO '{}'@'{}'; FLUSH PRIVILEGES;",
+        mariadb_ident(db_name)?,
+        mariadb_literal(validate_db_user(target_user)?)?,
+        mariadb_literal(validate_db_host(host)?)?,
     );
-    let output = Command::new("mysql")
-        .args([&format!("-u{admin}"), &format!("-p{admin_pw}"), "-e", &sql])
-        .output()
-        .map_err(|e| e.to_string())?;
-
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).to_string())
-    }
+    run_mariadb_sql(admin, admin_pw, &sql)
 }
 
 fn grant_postgres_privileges(admin: &str, admin_pw: &str, target_user: &str, db_name: &str) -> Result<(), String> {
@@ -463,6 +556,7 @@ pub fn import_sql(
     if db_name.trim().is_empty() {
         return Err(tr("대상 데이터베이스 이름이 비어 있습니다.").to_string());
     }
+    validate_db_name(db_name)?;
     let path = Path::new(sql_path);
     if !path.exists() {
         return Err(tr("SQL 파일을 찾을 수 없습니다.").to_string());
@@ -537,13 +631,8 @@ pub fn import_sql(
 
     // 5) DB 클라이언트 실행 (sed 출력을 stdin으로)
     let db_child = match engine {
-        DbEngine::MariaDb => Command::new("mysql")
-            .args([
-                &format!("-u{user}"),
-                &format!("-p{password}"),
-                "--default-character-set=utf8mb4",
-                db_name,
-            ])
+        DbEngine::MariaDb => mariadb_command("mysql", user, password)
+            .args(["--default-character-set=utf8mb4", "--", db_name])
             .stdin(Stdio::from(sed_stdout))
             .stderr(Stdio::piped())
             .spawn()
@@ -595,13 +684,12 @@ fn create_database_if_not_exists(engine: DbEngine, user: &str, password: &str, d
 }
 
 fn create_mariadb_database_if_not_exists(user: &str, password: &str, db_name: &str) -> Result<(), String> {
-    let output = Command::new("mysql")
+    let ident = mariadb_ident(db_name)?;
+    let output = mariadb_command("mysql", user, password)
         .args([
-            &format!("-u{user}"),
-            &format!("-p{password}"),
             "-e",
             &format!(
-                "CREATE DATABASE IF NOT EXISTS `{db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+                "CREATE DATABASE IF NOT EXISTS {ident} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
             ),
         ])
         .output()
@@ -615,8 +703,8 @@ fn create_mariadb_database_if_not_exists(user: &str, password: &str, db_name: &s
 }
 
 fn run_mariadb_sql(user: &str, password: &str, sql: &str) -> Result<(), String> {
-    let output = Command::new("mysql")
-        .args([&format!("-u{user}"), &format!("-p{password}"), "-e", sql])
+    let output = mariadb_command("mysql", user, password)
+        .args(["-e", sql])
         .output()
         .map_err(|e| e.to_string())?;
 
@@ -689,4 +777,72 @@ fn pg_ident(value: &str) -> String {
 
 fn pg_literal(value: &str) -> String {
     value.replace('\'', "''")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_db_names_users_hosts_and_prefixes() {
+        assert!(validate_db_name("my_app-1").is_ok());
+        assert!(validate_db_name("_private").is_ok());
+        for bad in [
+            "",
+            "-eSELECT 1",
+            "a`; DROP DATABASE x;--",
+            "a\\' OR 1=1--",
+            "../evil",
+            "db name",
+            "db;drop",
+        ] {
+            assert!(validate_db_name(bad).is_err(), "db should be rejected: {bad}");
+        }
+
+        assert!(validate_db_user("app_user.1").is_ok());
+        for bad in ["", "-admin", "u' OR '1'='1", "u;drop", "u\\x"] {
+            assert!(validate_db_user(bad).is_err(), "user should be rejected: {bad}");
+        }
+
+        assert!(validate_db_host("localhost").is_ok());
+        assert!(validate_db_host("127.0.0.1").is_ok());
+        assert!(validate_db_host("192.168.%").is_ok());
+        for bad in ["", "-h", "localhost' OR '1'='1", "host;drop"] {
+            assert!(validate_db_host(bad).is_err(), "host should be rejected: {bad}");
+        }
+
+        assert!(validate_table_prefix("wp_").is_ok());
+        assert!(validate_table_prefix("rx_2").is_ok());
+        for bad in ["", "wp_' OR 1=1--", "wp-dash", "wp`"] {
+            assert!(validate_table_prefix(bad).is_err(), "prefix should be rejected: {bad}");
+        }
+    }
+
+    #[test]
+    fn mariadb_literal_escapes_backslash_and_quotes_and_rejects_newlines() {
+        assert_eq!(mariadb_literal("a'b\\c").unwrap(), "a\\'b\\\\c");
+        assert!(mariadb_literal("pw\nDROP TABLE x;").is_err());
+        assert!(mariadb_literal("pw\0x").is_err());
+    }
+
+    #[test]
+    fn mariadb_command_uses_env_not_cmdline_password() {
+        let cmd = mariadb_command("mysql", "root", "s3cr3t!");
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
+        assert!(!args.iter().any(|a| a.contains("s3cr3t!") || a.starts_with("-p")));
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().to_string(), v.map(|x| x.to_string_lossy().to_string())))
+            .collect();
+        assert!(envs.contains(&("MYSQL_PWD".to_string(), Some("s3cr3t!".to_string()))));
+    }
+
+    #[test]
+    fn rejects_sqli_before_spawning_mysql() {
+        assert!(create_database(DbEngine::MariaDb, "root", "pw", "a`; DROP DATABASE x;--").is_err());
+        assert!(create_database(DbEngine::MariaDb, "root", "pw", "-eSELECT 1").is_err());
+        assert!(create_user(DbEngine::MariaDb, "root", "pw", "u' OR 1=1--", "pw", "localhost").is_err());
+        assert!(create_user(DbEngine::MariaDb, "root", "pw", "okuser", "pw\nDROP", "localhost").is_err());
+        assert!(grant_privileges(DbEngine::MariaDb, "root", "pw", "okuser", "localhost", "../evil").is_err());
+    }
 }

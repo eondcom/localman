@@ -1,7 +1,7 @@
 //! Apache vhost 설정 생성. 설정 내용은 OS 무관하고, 파일을 어디에 두고 어떻게
 //! 활성화하는지만 platform 쪽에서 OS별로 처리한다.
 
-use super::project::{ProjectType, VhostProject, list_projects};
+use super::project::{ProjectType, VhostProject, list_projects, validate_project};
 use super::settings::{load_settings, save_settings};
 use super::tls::{self, CertPaths};
 use crate::i18n::trf;
@@ -17,11 +17,12 @@ const LOCAL_ONLY: &str = "\x20   <Location />\n\
                           \x20       Require local\n\
                           \x20   </Location>\n";
 
-pub(crate) fn build_vhost_conf(p: &VhostProject) -> String {
+pub(crate) fn build_vhost_conf(p: &VhostProject) -> Result<String, String> {
+    validate_project(p)?;
     let conf = build_vhost_body(p);
     // 모든 템플릿이 "</VirtualHost>\n" 으로 끝난다
     let end = conf.rfind("</VirtualHost>").expect("vhost 템플릿에 </VirtualHost> 가 없다");
-    format!("{}{LOCAL_ONLY}{}", &conf[..end], &conf[end..])
+    Ok(format!("{}{LOCAL_ONLY}{}", &conf[..end], &conf[end..]))
 }
 
 fn build_vhost_body(p: &VhostProject) -> String {
@@ -88,23 +89,28 @@ pub(crate) fn https_port() -> u16 {
 
 /// :80 설정을 그대로 복제해 :443 가상호스트를 만든다. http 도 계속 열어 둔다
 /// (dev server 나 외부 콜백이 http 를 쓰는 경우가 있어 강제로 넘기지 않는다).
-pub(crate) fn tls_vhost(conf80: &str, tls: &CertPaths) -> String {
+pub(crate) fn tls_vhost(conf80: &str, tls: &CertPaths) -> Result<String, String> {
+    let cert_s = tls.cert.to_string_lossy();
+    let key_s = tls.key.to_string_lossy();
+    for s in [&cert_s, &key_s] {
+        if s.chars().any(|c| c.is_control() || c == '"') {
+            return Err("invalid TLS certificate path".into());
+        }
+    }
     // 맥은 인증서 경로에 공백("Application Support")이 있어 따옴표로 감싼다.
-    conf80.replacen(
+    Ok(conf80.replacen(
         "<VirtualHost *:80>\n",
         &format!(
             "<VirtualHost *:{}>\n\
              \x20   SSLEngine on\n\
-             \x20   SSLCertificateFile \"{}\"\n\
-             \x20   SSLCertificateKeyFile \"{}\"\n\
-             \x20   # 프록시 뒤 앱이 https 로 접속된 걸 알도록 (리다이렉트·쿠키 Secure 판단)\n\
+             \x20   SSLCertificateFile \"{cert_s}\"\n\
+             \x20   SSLCertificateKeyFile \"{key_s}\"\n\
+             \x20   # 프록시 뒤 앱이 https 로 접속된 걸 알도록 (리다이렉트, 쿠키 Secure 판단)\n\
              \x20   RequestHeader set X-Forwarded-Proto https\n",
             https_port(),
-            tls.cert.display(),
-            tls.key.display(),
         ),
         1,
-    )
+    ))
 }
 
 /// 등록된 프로젝트의 vhost 를 모두 다시 쓴다. Apache 를 켤 때 부른다.
@@ -119,15 +125,17 @@ pub(crate) fn sync_vhosts() {
 }
 
 pub(crate) fn write_vhost(p: &VhostProject) -> Result<(), String> {
-    let mut conf = build_vhost_conf(p);
+    let mut conf = build_vhost_conf(p)?;
+    let mut active_https_port = 0u16;
     if load_settings().https {
         let paths = tls::ensure_cert(&p.domain)?;
         platform::ensure_ssl_module()?;
-        let tls_conf = tls_vhost(&conf, &paths);
+        let tls_conf = tls_vhost(&conf, &paths)?;
         conf.push('\n');
         conf.push_str(&tls_conf);
+        active_https_port = https_port();
     }
-    platform::write_site(&p.id, &conf)
+    platform::write_site(p, &conf, active_https_port)
 }
 
 /// 등록된 모든 사이트의 vhost 를 다시 쓴다 (https 켜기/끄기 후). 줄 단위 결과를 돌려준다.
@@ -190,7 +198,7 @@ mod tests {
 
     #[test]
     fn next_vhost_proxies_websocket_before_root() {
-        let conf = build_vhost_conf(&project(ProjectType::NextJs, "/srv/x", "app", 5005));
+        let conf = build_vhost_conf(&project(ProjectType::NextJs, "/srv/x", "app", 5005)).unwrap();
         // HMR 경로를 고정하지 않고 Upgrade 헤더로 판별한다 (webpack/turbopack 모두 대응)
         assert!(conf.contains("RewriteCond %{HTTP:Upgrade} =websocket [NC]"));
         assert!(conf.contains("RewriteRule ^/?(.*) ws://127.0.0.1:5005/$1 [P,L]"));
@@ -203,21 +211,21 @@ mod tests {
 
     #[test]
     fn php_vhost_uses_app_dir_as_document_root() {
-        let conf = build_vhost_conf(&project(ProjectType::Php, "/srv/laravel", "public", 80));
+        let conf = build_vhost_conf(&project(ProjectType::Php, "/srv/laravel", "public", 80)).unwrap();
         assert!(conf.contains("DocumentRoot \"/srv/laravel/public\""));
         // 하위 디렉토리가 없으면 경로 그대로
-        let conf2 = build_vhost_conf(&project(ProjectType::Php, "/srv/plain", "", 80));
+        let conf2 = build_vhost_conf(&project(ProjectType::Php, "/srv/plain", "", 80)).unwrap();
         assert!(conf2.contains("DocumentRoot \"/srv/plain\"\n"));
     }
 
     #[test]
     fn tls_vhost_mirrors_http_block_on_443() {
-        let conf = build_vhost_conf(&project(ProjectType::NextJs, "/srv/x", "", 5005));
+        let conf = build_vhost_conf(&project(ProjectType::NextJs, "/srv/x", "", 5005)).unwrap();
         let paths = CertPaths {
             cert: "/Users/me/Library/Application Support/localman/tls/certs/demo.localhost.pem".into(),
             key: "/Users/me/Library/Application Support/localman/tls/certs/demo.localhost.key".into(),
         };
-        let tls = tls_vhost(&conf, &paths);
+        let tls = tls_vhost(&conf, &paths).unwrap();
         assert!(tls.starts_with(&format!("<VirtualHost *:{}>\n", https_port())));
         assert!(!tls.contains("*:80"));
         // 공백이 있는 경로는 따옴표로 감싸야 Apache 가 읽는다
@@ -229,20 +237,32 @@ mod tests {
     #[test]
     fn every_vhost_accepts_local_requests_only() {
         for t in [ProjectType::Php, ProjectType::Python, ProjectType::NextJs] {
-            let conf = build_vhost_conf(&project(t.clone(), "/srv/x", "", 5001));
+            let conf = build_vhost_conf(&project(t.clone(), "/srv/x", "", 5001)).unwrap();
             let loc = conf.find("    <Location />\n        Require local\n    </Location>\n").expect("Require local 없음");
             assert!(loc < conf.find("</VirtualHost>").unwrap());
             assert!(conf.ends_with("</VirtualHost>\n"));
             // https 가상호스트도 같은 제한을 갖는다
             let paths = CertPaths { cert: "/c.pem".into(), key: "/k.pem".into() };
-            assert!(tls_vhost(&conf, &paths).contains("Require local"));
+            assert!(tls_vhost(&conf, &paths).unwrap().contains("Require local"));
         }
     }
 
     #[test]
     fn python_vhost_unchanged() {
-        let conf = build_vhost_conf(&project(ProjectType::Python, "/srv/x", "", 5001));
+        let conf = build_vhost_conf(&project(ProjectType::Python, "/srv/x", "", 5001)).unwrap();
         assert!(conf.contains("ProxyPass / http://127.0.0.1:5001/"));
         assert!(!conf.contains("ws://"));
+    }
+
+    #[test]
+    fn rejects_apache_directive_injection_in_vhost() {
+        let mut p = project(ProjectType::Php, "/srv/x\"\nErrorLog \"|/bin/sh -c id", "", 80);
+        assert!(build_vhost_conf(&p).is_err());
+        p.path = "/srv/x".into();
+        p.domain = "demo.localhost\r\nErrorLog \"|/bin/sh".into();
+        assert!(build_vhost_conf(&p).is_err());
+        p.domain = "demo.localhost".into();
+        p.id = "../pwn".into();
+        assert!(build_vhost_conf(&p).is_err());
     }
 }

@@ -111,6 +111,7 @@ pub fn port_is_free(port: u16) -> bool {
 }
 
 pub fn add_project(mut project: VhostProject) -> Result<(), String> {
+    validate_project(&project)?;
     eprintln!("[localman] 프로젝트 추가: {} ({:?})", project.id, project.project_type);
     // 실행 명령의 포트를 vhost가 프록시할 포트와 맞춘다
     if project.project_type == ProjectType::NextJs {
@@ -173,6 +174,7 @@ pub fn update_project(
         p.start_command = sync_port_in_command(&p.start_command, p.port);
     }
     let updated = p.clone();
+    validate_project(&updated)?;
     save_projects(&list)?;
     if updated.project_type.is_proxied() {
         ensure_proxy_module(updated.project_type == ProjectType::NextJs)?;
@@ -182,9 +184,11 @@ pub fn update_project(
     Ok(())
 }
 
-/// 사이트 주소 검사 — `*.localhost` 아래 한 단계 이상 (예: `v1.yncare.localhost`).
-/// 각 이름 조각은 영문 소문자·숫자·`-`, 앞뒤 `-` 금지. 브라우저가 `*.localhost` 를 모두 127.0.0.1 로 보낸다.
-pub fn valid_domain(domain: &str) -> Result<String, String> {
+/// 사이트 주소 형식 검사 (`*.localhost` 아래 한 단계 이상).
+fn valid_domain_syntax(domain: &str, allow_pma: bool) -> Result<String, String> {
+    if domain.chars().any(|c| c.is_control()) {
+        return Err("domain: control characters are not allowed".into());
+    }
     let d = domain.trim().trim_end_matches('.').to_lowercase();
     let Some(head) = d.strip_suffix(".localhost") else {
         return Err("domain: must end with .localhost (e.g. v1.yncare.localhost)".into());
@@ -199,13 +203,79 @@ pub fn valid_domain(domain: &str) -> Result<String, String> {
             && !label.ends_with('-')
             && label.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
         if !ok {
-            return Err(format!("domain: invalid part '{label}' — lowercase letters, digits, - only"));
+            return Err(format!("domain: invalid part '{label}' - lowercase letters, digits, - only"));
         }
     }
-    if head == "pma" {
+    if head == "pma" && !allow_pma {
         return Err("domain: pma.localhost is reserved for the DB tool".into());
     }
     Ok(d)
+}
+
+/// 사이트 주소 검사 - `*.localhost` 아래 한 단계 이상 (예: `v1.yncare.localhost`).
+/// 각 이름 조각은 영문 소문자, 숫자, `-`, 앞뒤 `-` 금지. 브라우저가 `*.localhost` 를 모두 127.0.0.1 로 보낸다.
+pub fn valid_domain(domain: &str) -> Result<String, String> {
+    valid_domain_syntax(domain, false)
+}
+
+/// 프로젝트 ID가 안전한 사이트 식별자(^[a-z0-9][a-z0-9-]{0,62}$)인지 검증한다.
+pub fn valid_project_id(id: &str) -> Result<(), String> {
+    if !crate::platform::is_valid_site_id(id) {
+        return Err(format!("invalid project id '{id}': use lowercase letters, digits, and - (1..63 chars)"));
+    }
+    Ok(())
+}
+
+/// Apache vhost 설정에 삽입될 경로(path, app_dir)의 안전성을 검증한다.
+/// 개행/제어문자, 따옴표, 셸 메타문자, 상위 경로(..) 컴포넌트를 모두 거부한다.
+pub fn valid_vhost_path(path: &str, allow_empty: bool) -> Result<(), String> {
+    use std::path::{Component, Path};
+    if path.is_empty() {
+        return if allow_empty {
+            Ok(())
+        } else {
+            Err("project path must not be empty".into())
+        };
+    }
+    if path
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '\'' | '$' | '`' | '\\' | ';' | '|' | '<' | '>'))
+    {
+        return Err("project path contains forbidden characters for Apache vhost config".into());
+    }
+    let p = Path::new(path);
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("project path must not contain '..' components".into());
+    }
+    if allow_empty && p.is_absolute() {
+        return Err("app_dir must be a relative path".into());
+    }
+    if !allow_empty {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err("project path must not be filesystem root '/'".into());
+        }
+        if let Some(home) = dirs::home_dir() {
+            let home_trimmed = home.to_string_lossy().trim_end_matches('/').to_string();
+            if !home_trimmed.is_empty() && trimmed == home_trimmed {
+                return Err("project path must not be the home directory itself".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 프로젝트 전체 필드(id, domain, path, app_dir, work_dir)가 Apache vhost 생성에 안전한지 검증한다.
+pub fn validate_project(p: &VhostProject) -> Result<(), String> {
+    valid_project_id(&p.id)?;
+    let normalized = valid_domain_syntax(&p.domain, p.id == "pma")?;
+    if normalized != p.domain {
+        return Err(format!("domain must be normalized lowercase .localhost: {}", p.domain));
+    }
+    valid_vhost_path(&p.path, false)?;
+    valid_vhost_path(&p.app_dir, true)?;
+    valid_vhost_path(&p.work_dir(), false)?;
+    Ok(())
 }
 
 /// 사이트 주소만 바꾼다 — 옛 hosts 줄을 빼고 vhost(·https 인증서)를 새 주소로 다시 쓴 뒤 저장.
@@ -304,6 +374,43 @@ mod tests {
         assert_eq!(list[0].app_dir, "");
         assert_eq!(list[0].work_dir(), "/home/dell/dev/kpop");
         assert_eq!(list[0].project_type, ProjectType::Python);
+    }
+
+    #[test]
+    fn validate_project_rejects_vhost_injection_and_traversal() {
+        let mut p = project(ProjectType::Php, "/srv/app", "public", 80);
+        assert!(validate_project(&p).is_ok());
+
+        // Quote / CRLF / Apache directive injection in path and app_dir
+        for bad_path in [
+            "/srv/app\"\nErrorLog \"|/bin/sh -c id",
+            "/srv/app\r\nServerAlias evil.localhost",
+            "/srv/app$evil",
+            "/srv/app`id`",
+            "/srv/../etc",
+            "/",
+            "",
+        ] {
+            p.path = bad_path.into();
+            assert!(validate_project(&p).is_err(), "path should be rejected: {bad_path:?}");
+        }
+        if let Some(home) = dirs::home_dir() {
+            p.path = home.to_string_lossy().to_string();
+            assert!(validate_project(&p).is_err(), "home dir itself should be rejected");
+        }
+        p.path = "/srv/app".into();
+
+        for bad_app_dir in ["pub\"lic", "pub\nlic", "../outside", "/abs/path"] {
+            p.app_dir = bad_app_dir.into();
+            assert!(validate_project(&p).is_err(), "app_dir should be rejected: {bad_app_dir:?}");
+        }
+        p.app_dir = "public".into();
+
+        // Bad project IDs
+        for bad_id in ["../evil", "a b", "Upper", "-dash", "a\nb", ""] {
+            p.id = bad_id.into();
+            assert!(validate_project(&p).is_err(), "id should be rejected: {bad_id:?}");
+        }
     }
 }
 
